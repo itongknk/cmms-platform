@@ -1,4 +1,5 @@
 <?php
+require_once __DIR__ . '/includes/wo_extra_fields.php';
 
 declare(strict_types=1);
 
@@ -221,7 +222,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $logCols = get_columns_wo($pdo, 'work_order_status_logs');
                 if (isset($logCols['to_status'])) {
                     $pdo->prepare(
-                        'INSERT INTO work_order_status_logs (work_order_id, from_status, to_status, changed_by_user_id, note)
+                        'INSERT INTO work_order_status_logs (work_order_id, from_status, to_status, changed_by, note)
                          VALUES (:wo_id, NULL, :to_st, :uid, :note)'
                     )->execute([
                         'wo_id' => $woId,
@@ -303,7 +304,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $logCols = get_columns_wo($pdo, 'work_order_status_logs');
                 if (isset($logCols['to_status'])) {
                     $pdo->prepare(
-                        'INSERT INTO work_order_status_logs (work_order_id, from_status, to_status, changed_by_user_id, note)
+                        'INSERT INTO work_order_status_logs (work_order_id, from_status, to_status, changed_by, note)
                          VALUES (:wo_id, :from_st, :to_st, :uid, :note)'
                     )->execute([
                         'wo_id'   => $woId,
