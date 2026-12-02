@@ -1,0 +1,775 @@
+<?php
+
+declare(strict_types=1);
+
+require_once __DIR__ . '/includes/bootstrap.php';
+
+require_login();
+
+if (!can('org.manage') && !can('identity.manage')) {
+    http_response_code(403);
+    exit('Forbidden: คุณไม่มีสิทธิ์เข้าถึงหน้าจัดการสาขาและผู้ใช้งาน');
+}
+
+$user = current_user();
+$orgId = (string) $user['organization_id'];
+$flash = null;
+
+$roleFriendlyLabels = [
+    'system_admin'       => 'ผู้ดูแลระบบ (ทำได้ทุกอย่าง)',
+    'central_maint_mgr'  => 'ผู้จัดการซ่อมบำรุงส่วนกลาง (ดูแลทุกสาขา/อนุมัติงาน)',
+    'branch_manager'     => 'ผู้จัดการสาขา (ดูแลงานและอนุมัติในสาขา)',
+    'it_technician'      => 'ทีมช่าง IT / ระบบ POS',
+    'general_technician' => 'ทีมช่างอาคาร / เครื่องจักร',
+    'fleet_technician'   => 'ทีมช่างยานพาหนะ / รถขนส่ง',
+    'fleet_dispatcher'   => 'ผู้ดูแลคิวรถ / ยานพาหนะ',
+    'requester'          => 'พนักงานทั่วไป (แจ้งซ่อมและติดตามงาน)',
+    'executive_auditor'  => 'ผู้บริหาร (ดูรายงานสรุปและ KPI)',
+];
+
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    verify_csrf();
+    $action = (string) ($_POST['action'] ?? '');
+
+    try {
+        if ($action === 'create_branch') {
+            if (!can('org.manage')) {
+                throw new RuntimeException('ไม่มีสิทธิ์สร้างสาขา');
+            }
+            $code = strtoupper(trim((string) ($_POST['code'] ?? '')));
+            $name = trim((string) ($_POST['name'] ?? ''));
+            $address = trim((string) ($_POST['address'] ?? ''));
+
+            if ($code === '' || $name === '') {
+                throw new InvalidArgumentException('กรุณากรอกรหัสสาขาและชื่อสาขา');
+            }
+
+            $stmt = db()->prepare(
+                'INSERT INTO branches (organization_id, code, name, address, timezone, is_active)
+                 VALUES (:org_id, :code, :name, :address, \'Asia/Bangkok\', TRUE)
+                 RETURNING id'
+            );
+            $stmt->execute([
+                'org_id' => $orgId,
+                'code' => $code,
+                'name' => $name,
+                'address' => $address !== '' ? $address : null,
+            ]);
+            $newBranchId = (string) $stmt->fetchColumn();
+
+            write_audit($orgId, $newBranchId, (string) $user['id'], 'branch.created', 'branches', $newBranchId, [], [
+                'code' => $code,
+                'name' => $name,
+            ]);
+
+            $flash = ['type' => 'success', 'msg' => "เพิ่มสาขา {$code} - {$name} เรียบร้อยแล้ว"];
+        } elseif ($action === 'create_user') {
+            if (!can('identity.manage')) {
+                throw new RuntimeException('ไม่มีสิทธิ์สร้างผู้ใช้งาน');
+            }
+
+            $fullName = trim((string) ($_POST['full_name'] ?? ''));
+            $empCode = strtoupper(trim((string) ($_POST['employee_code'] ?? '')));
+            $username = strtolower(trim((string) ($_POST['username'] ?? '')));
+            $password = (string) ($_POST['password'] ?? '');
+            $roleId = trim((string) ($_POST['role_id'] ?? ''));
+            $scopeMode = (string) ($_POST['scope_mode'] ?? 'branch');
+            $branchId = trim((string) ($_POST['branch_id'] ?? ''));
+            $lineUserId = trim((string) ($_POST['line_user_id'] ?? ''));
+
+            if ($empCode === '') {
+                $empCode = 'EMP-' . strtoupper(bin2hex(random_bytes(2)));
+            }
+
+            if ($fullName === '' || $username === '' || strlen($password) < 6 || $roleId === '') {
+                throw new InvalidArgumentException('กรุณากรอกชื่อ-นามสกุล, Username, บทบาท และรหัสผ่านอย่างน้อย 6 ตัวอักษร');
+            }
+            if (!preg_match('/^[a-z0-9._-]{3,50}$/', $username)) {
+                throw new InvalidArgumentException('Username ใช้ได้เฉพาะ a-z, 0-9, ., _, - ความยาว 3-50 ตัวอักษร');
+            }
+            if ($scopeMode === 'branch' && $branchId === '') {
+                throw new InvalidArgumentException('กรุณาเลือกสาขาสำหรับผู้ใช้งานประจำสาขา');
+            }
+
+            $pdo = db();
+            $pdo->beginTransaction();
+
+            $empStmt = $pdo->prepare(
+                'INSERT INTO employees (organization_id, branch_id, employee_code, full_name, is_active)
+                 VALUES (:org_id, :branch_id, :code, :full_name, TRUE)
+                 RETURNING id'
+            );
+            $empStmt->execute([
+                'org_id' => $orgId,
+                'branch_id' => $branchId !== '' ? $branchId : null,
+                'code' => $empCode,
+                'full_name' => $fullName,
+            ]);
+            $empId = (string) $empStmt->fetchColumn();
+
+            $hash = password_hash($password, PASSWORD_BCRYPT);
+            $userStmt = $pdo->prepare(
+                'INSERT INTO users (organization_id, employee_id, username, password_hash, line_user_id, status)
+                 VALUES (:org_id, :emp_id, :username, :hash, :luid, \'active\')
+                 RETURNING id'
+            );
+            $userStmt->execute([
+                'org_id' => $orgId,
+                'emp_id' => $empId,
+                'username' => $username,
+                'hash' => $hash,
+                'luid' => $lineUserId !== '' ? $lineUserId : null,
+            ]);
+            $newUserId = (string) $userStmt->fetchColumn();
+
+            $pdo->prepare(
+                'INSERT INTO user_roles (user_id, role_id, assigned_by)
+                 VALUES (:uid, :rid, :by_id)'
+            )->execute([
+                'uid' => $newUserId,
+                'rid' => $roleId,
+                'by_id' => $user['id'],
+            ]);
+
+            if ($scopeMode === 'all') {
+                $pdo->prepare(
+                    'INSERT INTO user_branch_scopes (user_id, organization_id, scope_type)
+                     VALUES (:uid, :org_id, \'all\')'
+                )->execute([
+                    'uid' => $newUserId,
+                    'org_id' => $orgId,
+                ]);
+            } else {
+                $pdo->prepare(
+                    'INSERT INTO user_branch_scopes (user_id, organization_id, branch_id, scope_type)
+                     VALUES (:uid, :org_id, :bid, \'branch\')'
+                )->execute([
+                    'uid' => $newUserId,
+                    'org_id' => $orgId,
+                    'bid' => $branchId,
+                ]);
+            }
+
+            $pdo->commit();
+
+            write_audit($orgId, $branchId !== '' ? $branchId : null, (string) $user['id'], 'user.created', 'users', $newUserId, [], [
+                'username' => $username,
+                'full_name' => $fullName,
+                'scope_mode' => $scopeMode,
+            ]);
+
+            $flash = ['type' => 'success', 'msg' => "เพิ่มผู้ใช้งาน {$fullName} ({$username}) เรียบร้อยแล้ว"];
+        } elseif ($action === 'update_user') {
+            if (!can('identity.manage')) {
+                throw new RuntimeException('ไม่มีสิทธิ์แก้ไขข้อมูลผู้ใช้งาน');
+            }
+
+            $targetUserId = trim((string) ($_POST['target_user_id'] ?? ''));
+            $fullName = trim((string) ($_POST['full_name'] ?? ''));
+            $empCode = strtoupper(trim((string) ($_POST['employee_code'] ?? '')));
+            $username = strtolower(trim((string) ($_POST['username'] ?? '')));
+            $newPassword = (string) ($_POST['new_password'] ?? '');
+            $roleId = trim((string) ($_POST['role_id'] ?? ''));
+            $scopeMode = (string) ($_POST['scope_mode'] ?? 'branch');
+            $branchId = trim((string) ($_POST['branch_id'] ?? ''));
+            $lineUserId = trim((string) ($_POST['line_user_id'] ?? ''));
+
+            if ($targetUserId === '' || $fullName === '' || $username === '' || $roleId === '') {
+                throw new InvalidArgumentException('กรุณากรอกชื่อ-นามสกุล, Username และหน้าที่งานให้ครบถ้วน');
+            }
+            if (!preg_match('/^[a-z0-9._-]{3,50}$/', $username)) {
+                throw new InvalidArgumentException('Username ใช้ได้เฉพาะ a-z, 0-9, ., _, - ความยาว 3-50 ตัวอักษร');
+            }
+            if ($newPassword !== '' && strlen($newPassword) < 6) {
+                throw new InvalidArgumentException('รหัสผ่านใหม่ต้องมีอย่างน้อย 6 ตัวอักษร');
+            }
+            if ($scopeMode === 'branch' && $branchId === '') {
+                throw new InvalidArgumentException('กรุณาเลือกสาขาสำหรับผู้ใช้งานประจำสาขา');
+            }
+
+            $pdo = db();
+            $curStmt = $pdo->prepare(
+                'SELECT id, employee_id, username FROM users WHERE id = :id AND organization_id = :org_id AND deleted_at IS NULL LIMIT 1'
+            );
+            $curStmt->execute(['id' => $targetUserId, 'org_id' => $orgId]);
+            $existing = $curStmt->fetch();
+            if (!$existing) {
+                throw new RuntimeException('ไม่พบข้อมูลผู้ใช้งานที่ต้องการแก้ไข');
+            }
+
+            $dupUser = $pdo->prepare('SELECT id FROM users WHERE username = :u AND id <> :id AND deleted_at IS NULL LIMIT 1');
+            $dupUser->execute(['u' => $username, 'id' => $targetUserId]);
+            if ($dupUser->fetch()) {
+                throw new InvalidArgumentException("Username '{$username}' มีผู้ใช้งานอื่นใช้แล้ว");
+            }
+
+            if ($lineUserId !== '') {
+                $dupLine = $pdo->prepare('SELECT id FROM users WHERE line_user_id = :l AND id <> :id AND deleted_at IS NULL LIMIT 1');
+                $dupLine->execute(['l' => $lineUserId, 'id' => $targetUserId]);
+                if ($dupLine->fetch()) {
+                    throw new InvalidArgumentException('LINE User ID นี้ถูกผูกกับบัญชีอื่นอยู่แล้ว');
+                }
+            }
+
+            $pdo->beginTransaction();
+
+            $empBranchId = $scopeMode === 'branch' ? $branchId : ($branchId !== '' ? $branchId : null);
+            if (!empty($existing['employee_id'])) {
+                $pdo->prepare(
+                    'UPDATE employees
+                     SET full_name = :full_name,
+                         employee_code = COALESCE(NULLIF(:code, \'\'), employee_code),
+                         branch_id = :branch_id,
+                         updated_at = NOW()
+                     WHERE id = :emp_id'
+                )->execute([
+                    'full_name' => $fullName,
+                    'code' => $empCode,
+                    'branch_id' => $empBranchId,
+                    'emp_id' => $existing['employee_id'],
+                ]);
+            } else {
+                $genCode = $empCode !== '' ? $empCode : ('EMP-' . strtoupper(bin2hex(random_bytes(2))));
+                $insEmp = $pdo->prepare(
+                    'INSERT INTO employees (organization_id, branch_id, employee_code, full_name, is_active)
+                     VALUES (:org_id, :branch_id, :code, :full_name, TRUE)
+                     RETURNING id'
+                );
+                $insEmp->execute([
+                    'org_id' => $orgId,
+                    'branch_id' => $empBranchId,
+                    'code' => $genCode,
+                    'full_name' => $fullName,
+                ]);
+                $newEmpId = (string) $insEmp->fetchColumn();
+                $pdo->prepare('UPDATE users SET employee_id = :emp_id WHERE id = :uid')
+                    ->execute(['emp_id' => $newEmpId, 'uid' => $targetUserId]);
+            }
+
+            if ($newPassword !== '') {
+                $pdo->prepare(
+                    'UPDATE users
+                     SET username = :username,
+                         password_hash = :hash,
+                         line_user_id = :luid,
+                         updated_at = NOW()
+                     WHERE id = :uid'
+                )->execute([
+                    'username' => $username,
+                    'hash' => password_hash($newPassword, PASSWORD_BCRYPT),
+                    'luid' => $lineUserId !== '' ? $lineUserId : null,
+                    'uid' => $targetUserId,
+                ]);
+            } else {
+                $pdo->prepare(
+                    'UPDATE users
+                     SET username = :username,
+                         line_user_id = :luid,
+                         updated_at = NOW()
+                     WHERE id = :uid'
+                )->execute([
+                    'username' => $username,
+                    'luid' => $lineUserId !== '' ? $lineUserId : null,
+                    'uid' => $targetUserId,
+                ]);
+            }
+
+            // อัปเดตหน้าที่งาน (Role)
+            $pdo->prepare('DELETE FROM user_roles WHERE user_id = :uid')->execute(['uid' => $targetUserId]);
+            $pdo->prepare('INSERT INTO user_roles (user_id, role_id, assigned_by) VALUES (:uid, :rid, :by_id)')
+                ->execute([
+                    'uid' => $targetUserId,
+                    'rid' => $roleId,
+                    'by_id' => $user['id'],
+                ]);
+
+            // อัปเดตขอบเขตสาขา (Branch Scope)
+            $pdo->prepare('DELETE FROM user_branch_scopes WHERE user_id = :uid')->execute(['uid' => $targetUserId]);
+            if ($scopeMode === 'all') {
+                $pdo->prepare(
+                    'INSERT INTO user_branch_scopes (user_id, organization_id, scope_type)
+                     VALUES (:uid, :org_id, \'all\')'
+                )->execute([
+                    'uid' => $targetUserId,
+                    'org_id' => $orgId,
+                ]);
+            } else {
+                $pdo->prepare(
+                    'INSERT INTO user_branch_scopes (user_id, organization_id, branch_id, scope_type)
+                     VALUES (:uid, :org_id, :bid, \'branch\')'
+                )->execute([
+                    'uid' => $targetUserId,
+                    'org_id' => $orgId,
+                    'bid' => $branchId,
+                ]);
+            }
+
+            $pdo->commit();
+
+            // หากแก้ไขบัญชีของตัวเอง ให้รีเฟรชชื่อและสิทธิ์ใน Session ทันที
+            if ($targetUserId === (string) $user['id']) {
+                $_SESSION['cmms_user']['username'] = $username;
+                $_SESSION['cmms_user']['full_name'] = $fullName;
+                $acl = refresh_user_acl($targetUserId);
+                $_SESSION['cmms_user']['permissions'] = $acl['permissions'];
+                $_SESSION['cmms_user']['has_all_branches'] = $acl['has_all_branches'];
+                $_SESSION['cmms_user']['branch_ids'] = $acl['branch_ids'];
+            }
+
+            write_audit($orgId, $scopeMode === 'branch' ? $branchId : null, (string) $user['id'], 'user.updated', 'users', $targetUserId, [], [
+                'username' => $username,
+                'full_name' => $fullName,
+                'scope_mode' => $scopeMode,
+                'password_changed' => $newPassword !== '',
+            ]);
+
+            $flash = ['type' => 'success', 'msg' => "บันทึกการแก้ไขข้อมูลของ {$fullName} ({$username}) เรียบร้อยแล้ว"];
+        } elseif ($action === 'toggle_user_status') {
+            if (!can('identity.manage')) {
+                throw new RuntimeException('ไม่มีสิทธิ์เปลี่ยนสถานะผู้ใช้งาน');
+            }
+            $targetUserId = trim((string) ($_POST['target_user_id'] ?? ''));
+            if ($targetUserId === '' || $targetUserId === (string) $user['id']) {
+                throw new InvalidArgumentException('ไม่สามารถระงับบัญชีของตัวเองได้');
+            }
+
+            $curStmt = db()->prepare('SELECT username, status FROM users WHERE id = :id AND organization_id = :org_id');
+            $curStmt->execute(['id' => $targetUserId, 'org_id' => $orgId]);
+            $target = $curStmt->fetch();
+            if (!$target) {
+                throw new RuntimeException('ไม่พบบัญชีผู้ใช้งาน');
+            }
+
+            $nextStatus = $target['status'] === 'active' ? 'suspended' : 'active';
+            db()->prepare('UPDATE users SET status = :st, updated_at = NOW() WHERE id = :id')
+                ->execute(['st' => $nextStatus, 'id' => $targetUserId]);
+
+            write_audit($orgId, null, (string) $user['id'], 'user.status_toggled', 'users', $targetUserId, [
+                'status' => $target['status'],
+            ], [
+                'status' => $nextStatus,
+                'username' => $target['username'],
+            ]);
+
+            $flash = ['type' => 'success', 'msg' => "อัปเดตสถานะของ {$target['username']} เป็น {$nextStatus} แล้ว"];
+        }
+    } catch (Throwable $e) {
+        if (db()->inTransaction()) {
+            db()->rollBack();
+        }
+        $flash = ['type' => 'danger', 'msg' => $e->getMessage()];
+    }
+}
+
+$branches = db()->prepare(
+    'SELECT id, code, name, address, is_active
+     FROM branches
+     WHERE organization_id = :org_id AND deleted_at IS NULL
+     ORDER BY code ASC'
+);
+$branches->execute(['org_id' => $orgId]);
+$branchList = $branches->fetchAll();
+
+$roles = db()->prepare(
+    'SELECT id, code, name
+     FROM roles
+     WHERE organization_id = :org_id
+     ORDER BY name ASC'
+);
+$roles->execute(['org_id' => $orgId]);
+$roleList = $roles->fetchAll();
+
+$usersStmt = db()->prepare(
+    'SELECT u.id, u.username, u.status, u.line_user_id,
+            e.employee_code, e.full_name, e.branch_id AS emp_branch_id,
+            (SELECT ur2.role_id::text FROM user_roles ur2 WHERE ur2.user_id = u.id LIMIT 1) AS primary_role_id,
+            CASE
+                WHEN EXISTS (
+                    SELECT 1 FROM user_branch_scopes s2
+                    WHERE s2.user_id = u.id AND s2.scope_type = \'all\'
+                ) THEN \'all\'
+                ELSE \'branch\'
+            END AS scope_mode,
+            COALESCE(
+                (SELECT s3.branch_id::text FROM user_branch_scopes s3 WHERE s3.user_id = u.id AND s3.scope_type = \'branch\' LIMIT 1),
+                e.branch_id::text,
+                \'\'
+            ) AS primary_branch_id,
+            COALESCE(STRING_AGG(DISTINCT r.code, \', \'), \'\') AS role_codes_str,
+            COALESCE(STRING_AGG(DISTINCT r.name, \', \'), \'-\') AS roles_label,
+            CASE
+                WHEN EXISTS (
+                    SELECT 1 FROM user_branch_scopes s
+                    WHERE s.user_id = u.id AND s.scope_type = \'all\'
+                ) THEN \'ทุกสาขา (ส่วนกลาง)\'
+                ELSE COALESCE(STRING_AGG(DISTINCT b.code || \' - \' || b.name, \', \'), \'ยังไม่ระบุสาขา\')
+            END AS scope_label
+     FROM users u
+     LEFT JOIN employees e ON e.id = u.employee_id
+     LEFT JOIN user_roles ur ON ur.user_id = u.id
+     LEFT JOIN roles r ON r.id = ur.role_id
+     LEFT JOIN user_branch_scopes s ON s.user_id = u.id
+     LEFT JOIN branches b ON b.id = s.branch_id
+     WHERE u.organization_id = :org_id AND u.deleted_at IS NULL
+     GROUP BY u.id, u.username, u.status, u.line_user_id, e.employee_code, e.full_name, e.branch_id
+     ORDER BY u.created_at DESC'
+);
+$usersStmt->execute(['org_id' => $orgId]);
+$userList = $usersStmt->fetchAll();
+?>
+<!doctype html>
+<html lang="th">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>จัดการสาขาและผู้ใช้งาน | Enterprise CMMS</title>
+  <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
+  <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.2/css/all.min.css" rel="stylesheet">
+</head>
+<body class="bg-light">
+  <?php require __DIR__ . '/includes/nav.php'; ?>
+
+  <main class="container-fluid px-4 pb-5">
+    <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+      <div>
+        <h4 class="fw-bold mb-0"><i class="fa-solid fa-building-user me-2 text-primary"></i>จัดการสาขาและผู้ใช้งาน</h4>
+        <div class="small text-muted">เพิ่มสาขา สร้างผู้ใช้งาน และแก้ไขข้อมูล/รหัสผ่าน/สิทธิ์สาขาได้ในหน้าเดียว</div>
+      </div>
+    </div>
+
+    <?php if ($flash): ?>
+      <div class="alert alert-<?= h($flash['type']) ?> alert-dismissible fade show" role="alert">
+        <?= h($flash['msg']) ?>
+        <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
+      </div>
+    <?php endif; ?>
+
+    <div class="row g-4 mb-4">
+      <?php if (can('org.manage')): ?>
+        <div class="col-lg-4">
+          <div class="card border-0 shadow-sm h-100">
+            <div class="card-header bg-white fw-bold py-3">
+              <i class="fa-solid fa-store me-1 text-success"></i> 1. เพิ่มสาขาใหม่
+            </div>
+            <div class="card-body">
+              <form method="post">
+                <input type="hidden" name="csrf_token" value="<?= h(csrf_token()) ?>">
+                <input type="hidden" name="action" value="create_branch">
+                <div class="mb-3">
+                  <label class="form-label fw-semibold">รหัสสาขา *</label>
+                  <input type="text" name="code" class="form-control" placeholder="เช่น BR-KTL" required>
+                </div>
+                <div class="mb-3">
+                  <label class="form-label fw-semibold">ชื่อสาขา *</label>
+                  <input type="text" name="name" class="form-control" placeholder="เช่น สาขากันทรลักษณ์" required>
+                </div>
+                <div class="mb-3">
+                  <label class="form-label fw-semibold">ที่อยู่ / หมายเหตุ (ไม่บังคับ)</label>
+                  <input type="text" name="address" class="form-control" placeholder="ระบุสถานที่ตั้งสั้นๆ">
+                </div>
+                <button type="submit" class="btn btn-success w-100">
+                  <i class="fa-solid fa-plus me-1"></i> บันทึกสาขา
+                </button>
+              </form>
+            </div>
+          </div>
+        </div>
+      <?php endif; ?>
+
+      <?php if (can('identity.manage')): ?>
+        <div class="col-lg-8">
+          <div class="card border-0 shadow-sm h-100">
+            <div class="card-header bg-white fw-bold py-3">
+              <i class="fa-solid fa-user-plus me-1 text-primary"></i> 2. เพิ่มผู้ใช้งาน (กำหนดหน้าที่และสาขาในขั้นตอนเดียว)
+            </div>
+            <div class="card-body">
+              <form method="post" class="row g-3" autocomplete="off">
+                <input type="hidden" name="csrf_token" value="<?= h(csrf_token()) ?>">
+                <input type="hidden" name="action" value="create_user">
+
+                <div class="col-md-6">
+                  <label class="form-label fw-semibold">ชื่อ-นามสกุล *</label>
+                  <input type="text" name="full_name" class="form-control" placeholder="เช่น นายสมชาย ใจดี" required>
+                </div>
+
+                <div class="col-md-6">
+                  <label class="form-label fw-semibold">หน้าที่ในระบบ (Role) *</label>
+                  <select name="role_id" class="form-select" required>
+                    <option value="">-- เลือกหน้าที่งาน --</option>
+                    <?php foreach ($roleList as $r): ?>
+                      <?php $label = $roleFriendlyLabels[$r['code']] ?? ($r['name'] . ' (' . $r['code'] . ')'); ?>
+                      <option value="<?= h($r['id']) ?>"><?= h($label) ?></option>
+                    <?php endforeach; ?>
+                  </select>
+                </div>
+
+                <div class="col-md-4">
+                  <label class="form-label fw-semibold">Username เข้าเว็บ *</label>
+                  <input type="text" name="username" class="form-control" placeholder="somchai" autocomplete="new-username" required>
+                </div>
+
+                <div class="col-md-4">
+                  <label class="form-label fw-semibold">รหัสผ่าน (อย่างน้อย 6 ตัว) *</label>
+                  <input type="password" name="password" class="form-control" minlength="6" autocomplete="new-password" required>
+                </div>
+
+                <div class="col-md-4">
+                  <label class="form-label fw-semibold">รหัสพนักงาน (สร้างอัตโนมัติได้)</label>
+                  <input type="text" name="employee_code" class="form-control" placeholder="เว้นว่าง = สุ่มอัตโนมัติ">
+                </div>
+
+                <div class="col-md-5">
+                  <label class="form-label fw-semibold">ขอบเขตสาขาที่ดูแล *</label>
+                  <select name="scope_mode" id="scopeMode" class="form-select" onchange="toggleBranchSelect()">
+                    <option value="branch">ประจำสาขาเดียว (เห็นเฉพาะสาขานั้น)</option>
+                    <option value="all">ดูแลทุกสาขา (ส่วนกลาง / ผู้บริหาร)</option>
+                  </select>
+                </div>
+
+                <div class="col-md-4" id="branchSelectWrap">
+                  <label class="form-label fw-semibold">เลือกสาขา *</label>
+                  <select name="branch_id" class="form-select">
+                    <option value="">-- เลือกสาขา --</option>
+                    <?php foreach ($branchList as $b): ?>
+                      <option value="<?= h($b['id']) ?>"><?= h($b['code']) ?> - <?= h($b['name']) ?></option>
+                    <?php endforeach; ?>
+                  </select>
+                </div>
+
+                <div class="col-md-3">
+                  <label class="form-label fw-semibold">LINE User ID (ถ้ามี)</label>
+                  <input type="text" name="line_user_id" class="form-control" placeholder="Uxxxxxxxx...">
+                </div>
+
+                <div class="col-12">
+                  <button type="submit" class="btn btn-primary">
+                    <i class="fa-solid fa-user-check me-1"></i> สร้างผู้ใช้งาน
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+        </div>
+      <?php endif; ?>
+    </div>
+
+    <div class="row g-4">
+      <div class="col-lg-4">
+        <div class="card border-0 shadow-sm">
+          <div class="card-header bg-white fw-bold py-3">สาขาทั้งหมด (<?= count($branchList) ?>)</div>
+          <div class="list-group list-group-flush">
+            <?php foreach ($branchList as $b): ?>
+              <div class="list-group-item d-flex justify-content-between align-items-center">
+                <div>
+                  <div class="fw-bold"><?= h($b['code']) ?> · <?= h($b['name']) ?></div>
+                  <?php if (!empty($b['address'])): ?>
+                    <div class="small text-muted"><?= h($b['address']) ?></div>
+                  <?php endif; ?>
+                </div>
+                <span class="badge bg-<?= $b['is_active'] ? 'success' : 'secondary' ?>">
+                  <?= $b['is_active'] ? 'ใช้งาน' : 'ปิด' ?>
+                </span>
+              </div>
+            <?php endforeach; ?>
+          </div>
+        </div>
+      </div>
+
+      <div class="col-lg-8">
+        <div class="card border-0 shadow-sm">
+          <div class="card-header bg-white fw-bold py-3">ผู้ใช้งานทั้งหมด (<?= count($userList) ?>)</div>
+          <div class="table-responsive">
+            <table class="table table-hover align-middle mb-0">
+              <thead class="table-light">
+                <tr>
+                  <th>ชื่อ-นามสกุล</th>
+                  <th>Username</th>
+                  <th>หน้าที่งาน</th>
+                  <th>สาขาที่ดูแล</th>
+                  <th>LINE</th>
+                  <th>สถานะ</th>
+                  <th class="text-end">จัดการ</th>
+                </tr>
+              </thead>
+              <tbody>
+                <?php foreach ($userList as $uRow): ?>
+                  <?php
+                  $firstRoleCode = trim(explode(',', (string) $uRow['role_codes_str'])[0] ?? '');
+                  $friendlyRole = $roleFriendlyLabels[$firstRoleCode] ?? $uRow['roles_label'];
+                  ?>
+                  <tr>
+                    <td>
+                      <div class="fw-semibold"><?= h($uRow['full_name'] ?: '-') ?></div>
+                      <div class="small text-muted"><?= h($uRow['employee_code'] ?: '-') ?></div>
+                    </td>
+                    <td><code><?= h($uRow['username']) ?></code></td>
+                    <td class="small"><?= h($friendlyRole) ?></td>
+                    <td class="small"><?= h($uRow['scope_label']) ?></td>
+                    <td>
+                      <?php if (!empty($uRow['line_user_id'])): ?>
+                        <span class="badge bg-success-subtle text-success border border-success-subtle" title="<?= h($uRow['line_user_id']) ?>">ผูกแล้ว</span>
+                      <?php else: ?>
+                        <span class="badge bg-light text-muted border">ยังไม่ผูก</span>
+                      <?php endif; ?>
+                    </td>
+                    <td>
+                      <?php if (can('identity.manage') && $uRow['id'] !== $user['id']): ?>
+                        <form method="post" class="d-inline">
+                          <input type="hidden" name="csrf_token" value="<?= h(csrf_token()) ?>">
+                          <input type="hidden" name="action" value="toggle_user_status">
+                          <input type="hidden" name="target_user_id" value="<?= h($uRow['id']) ?>">
+                          <button type="submit" class="btn btn-sm btn-<?= $uRow['status'] === 'active' ? 'outline-success' : 'outline-secondary' ?>">
+                            <?= $uRow['status'] === 'active' ? 'ใช้งานอยู่' : 'ระงับชั่วคราว' ?>
+                          </button>
+                        </form>
+                      <?php else: ?>
+                        <span class="badge bg-success"><?= h($uRow['status']) ?></span>
+                      <?php endif; ?>
+                    </td>
+                    <td class="text-end">
+                      <?php if (can('identity.manage')): ?>
+                        <button
+                          type="button"
+                          class="btn btn-sm btn-outline-primary"
+                          data-bs-toggle="modal"
+                          data-bs-target="#editUserModal"
+                          data-id="<?= h($uRow['id']) ?>"
+                          data-fullname="<?= h((string) ($uRow['full_name'] ?? '')) ?>"
+                          data-empcode="<?= h((string) ($uRow['employee_code'] ?? '')) ?>"
+                          data-username="<?= h((string) $uRow['username']) ?>"
+                          data-roleid="<?= h((string) ($uRow['primary_role_id'] ?? '')) ?>"
+                          data-scopemode="<?= h((string) ($uRow['scope_mode'] ?? 'branch')) ?>"
+                          data-branchid="<?= h((string) ($uRow['primary_branch_id'] ?? '')) ?>"
+                          data-lineuid="<?= h((string) ($uRow['line_user_id'] ?? '')) ?>"
+                          onclick="openEditUserModal(this)"
+                        >
+                          <i class="fa-solid fa-pen-to-square me-1"></i> แก้ไข
+                        </button>
+                      <?php endif; ?>
+                    </td>
+                  </tr>
+                <?php endforeach; ?>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <?php if (can('identity.manage')): ?>
+    <!-- Modal แก้ไขข้อมูลผู้ใช้งาน -->
+    <div class="modal fade" id="editUserModal" tabindex="-1" aria-hidden="true">
+      <div class="modal-dialog modal-lg modal-dialog-centered">
+        <div class="modal-content border-0 shadow">
+          <form method="post" autocomplete="off">
+            <div class="modal-header bg-light">
+              <h5 class="modal-title fw-bold"><i class="fa-solid fa-user-pen text-primary me-2"></i>แก้ไขข้อมูลผู้ใช้งาน</h5>
+              <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+            </div>
+            <div class="modal-body">
+              <input type="hidden" name="csrf_token" value="<?= h(csrf_token()) ?>">
+              <input type="hidden" name="action" value="update_user">
+              <input type="hidden" name="target_user_id" id="editTargetUserId">
+
+              <div class="row g-3">
+                <div class="col-md-6">
+                  <label class="form-label fw-semibold">ชื่อ-นามสกุล *</label>
+                  <input type="text" name="full_name" id="editFullName" class="form-control" required>
+                </div>
+
+                <div class="col-md-6">
+                  <label class="form-label fw-semibold">หน้าที่ในระบบ (Role) *</label>
+                  <select name="role_id" id="editRoleId" class="form-select" required>
+                    <option value="">-- เลือกหน้าที่งาน --</option>
+                    <?php foreach ($roleList as $r): ?>
+                      <?php $label = $roleFriendlyLabels[$r['code']] ?? ($r['name'] . ' (' . $r['code'] . ')'); ?>
+                      <option value="<?= h($r['id']) ?>"><?= h($label) ?></option>
+                    <?php endforeach; ?>
+                  </select>
+                </div>
+
+                <div class="col-md-4">
+                  <label class="form-label fw-semibold">Username เข้าเว็บ *</label>
+                  <input type="text" name="username" id="editUsername" class="form-control" required>
+                </div>
+
+                <div class="col-md-4">
+                  <label class="form-label fw-semibold">รหัสผ่านใหม่ (เว้นว่างถ้าไม่เปลี่ยน)</label>
+                  <input type="password" name="new_password" id="editNewPassword" class="form-control" minlength="6" placeholder="กรอกเมื่อต้องการเปลี่ยน" autocomplete="new-password">
+                </div>
+
+                <div class="col-md-4">
+                  <label class="form-label fw-semibold">รหัสพนักงาน</label>
+                  <input type="text" name="employee_code" id="editEmpCode" class="form-control">
+                </div>
+
+                <div class="col-md-5">
+                  <label class="form-label fw-semibold">ขอบเขตสาขาที่ดูแล *</label>
+                  <select name="scope_mode" id="editScopeMode" class="form-select" onchange="toggleEditBranchSelect()">
+                    <option value="branch">ประจำสาขาเดียว (เห็นเฉพาะสาขานั้น)</option>
+                    <option value="all">ดูแลทุกสาขา (ส่วนกลาง / ผู้บริหาร)</option>
+                  </select>
+                </div>
+
+                <div class="col-md-4" id="editBranchSelectWrap">
+                  <label class="form-label fw-semibold">เลือกสาขา *</label>
+                  <select name="branch_id" id="editBranchId" class="form-select">
+                    <option value="">-- เลือกสาขา --</option>
+                    <?php foreach ($branchList as $b): ?>
+                      <option value="<?= h($b['id']) ?>"><?= h($b['code']) ?> - <?= h($b['name']) ?></option>
+                    <?php endforeach; ?>
+                  </select>
+                </div>
+
+                <div class="col-md-3">
+                  <label class="form-label fw-semibold">LINE User ID</label>
+                  <input type="text" name="line_user_id" id="editLineUid" class="form-control" placeholder="Uxxxxxxxx...">
+                </div>
+              </div>
+            </div>
+            <div class="modal-footer bg-light">
+              <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">ยกเลิก</button>
+              <button type="submit" class="btn btn-primary">
+                <i class="fa-solid fa-floppy-disk me-1"></i> บันทึกการเปลี่ยนแปลง
+              </button>
+            </div>
+          </form>
+        </div>
+      </div>
+    </div>
+  <?php endif; ?>
+
+  <script>
+    function toggleBranchSelect() {
+      const mode = document.getElementById('scopeMode')?.value;
+      const wrap = document.getElementById('branchSelectWrap');
+      if (wrap) {
+        wrap.style.display = mode === 'all' ? 'none' : 'block';
+      }
+    }
+
+    function toggleEditBranchSelect() {
+      const mode = document.getElementById('editScopeMode')?.value;
+      const wrap = document.getElementById('editBranchSelectWrap');
+      if (wrap) {
+        wrap.style.display = mode === 'all' ? 'none' : 'block';
+      }
+    }
+
+    function openEditUserModal(btn) {
+      document.getElementById('editTargetUserId').value = btn.dataset.id || '';
+      document.getElementById('editFullName').value = btn.dataset.fullname || '';
+      document.getElementById('editEmpCode').value = btn.dataset.empcode || '';
+      document.getElementById('editUsername').value = btn.dataset.username || '';
+      document.getElementById('editNewPassword').value = '';
+      document.getElementById('editRoleId').value = btn.dataset.roleid || '';
+      document.getElementById('editScopeMode').value = btn.dataset.scopemode || 'branch';
+      document.getElementById('editBranchId').value = btn.dataset.branchid || '';
+      document.getElementById('editLineUid').value = btn.dataset.lineuid || '';
+      toggleEditBranchSelect();
+    }
+  </script>
+  <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
+</body>
+</html>
