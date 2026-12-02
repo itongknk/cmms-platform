@@ -515,12 +515,34 @@ try {
                 </tr>
               </thead>
               <tbody>
-                <?php if (!$recentWorkOrders): ?>
+                <?php
+// --- RECENT_WO_FIX_START ---
+if (empty($recentWorkOrders) && isset($pdo) && ($pdo instanceof PDO)) {
+    try {
+        $sqlRecentFixed = 'SELECT id, wo_number, title, COALESCE(service_domain::text, ''general'') AS service_domain, COALESCE(status::text, ''submitted'') AS status, created_at FROM work_orders WHERE deleted_at IS NULL ORDER BY created_at DESC LIMIT 6';
+        $stRecentFixed = $pdo->query($sqlRecentFixed);
+        if ($stRecentFixed) {
+            $recentWorkOrders = $stRecentFixed->fetchAll(PDO::FETCH_ASSOC);
+        }
+    } catch (Throwable $e) {
+    }
+}
+// --- RECENT_WO_FIX_END ---
+?>
+<?php if (!$recentWorkOrders): ?>
                   <tr>
                     <td colspan="3" class="text-center text-muted py-4 small">ยังไม่มีรายการใบแจ้งซ่อมในระบบ</td>
                   </tr>
                 <?php else: ?>
-                  <?php foreach ($recentWorkOrders as $wo): ?>
+                  <?php // --- RECENT_WO_FALLBACK_START ---
+if (empty($recentWorkOrders) && isset($pdo) && ($pdo instanceof PDO)) {
+    try {
+        $stRecent = $pdo->query("SELECT id, wo_number, title, COALESCE(service_domain::text, 'general') AS service_domain, COALESCE(status::text, 'submitted') AS status, created_at FROM work_orders WHERE deleted_at IS NULL ORDER BY created_at DESC LIMIT 5");
+        if ($stRecent) { $recentWorkOrders = $stRecent->fetchAll(PDO::FETCH_ASSOC); }
+    } catch (Throwable $e) { /* keep empty */ }
+}
+// --- RECENT_WO_FALLBACK_END ---
+foreach ($recentWorkOrders as $wo): ?>
                     <tr>
                       <td class="small fw-semibold"><?= h((string) $wo['title']) ?></td>
                       <td><span class="badge bg-secondary-subtle text-dark"><?= h(strtoupper((string) $wo['service_domain'])) ?></span></td>
