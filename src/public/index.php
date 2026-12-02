@@ -519,8 +519,9 @@ try {
 // --- RECENT_WO_FIX_START ---
 if (empty($recentWorkOrders) && isset($pdo) && ($pdo instanceof PDO)) {
     try {
-        $sqlRecentFixed = 'SELECT id, wo_number, title, COALESCE(service_domain::text, ''general'') AS service_domain, COALESCE(status::text, ''submitted'') AS status, created_at FROM work_orders WHERE deleted_at IS NULL ORDER BY created_at DESC LIMIT 6';
-        $stRecentFixed = $pdo->query($sqlRecentFixed);
+        $stRecentFixed = $pdo->query(
+"SELECT id, wo_number, title, COALESCE(service_domain::text, 'general') AS service_domain, COALESCE(status::text, 'submitted') AS status, created_at FROM work_orders WHERE deleted_at IS NULL ORDER BY created_at DESC LIMIT 6"
+);
         if ($stRecentFixed) {
             $recentWorkOrders = $stRecentFixed->fetchAll(PDO::FETCH_ASSOC);
         }
