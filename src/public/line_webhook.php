@@ -207,7 +207,7 @@ foreach ($payload['events'] as $event) {
             $uStmt = db()->prepare(
                 'SELECT id, organization_id
                  FROM users
-                 WHERE line_user_id = :luid AND deleted_at IS NULL AND status = 'active'
+                 WHERE line_user_id = :luid AND deleted_at IS NULL AND status = "active"
                  LIMIT 1'
             );
             $uStmt->execute(['luid' => $lineUserId]);
