@@ -544,6 +544,62 @@ if ($workOrders && function_exists('cmms_get_work_order_attachments') && table_e
 $defaultBranchId = (string) ($branches[0]['id'] ?? '');
 $hasActiveFilter = ($filterBranchId !== '' || $filterDomain !== '' || $filterStatus !== '' || $filterPriority !== '' || $filterQuery !== '');
 
+// WO_PENDING_FILTER_START
+$activeStatuses = ['submitted', 'assigned', 'in_progress', 'on_hold'];
+$doneStatuses = ['completed', 'closed', 'cancelled'];
+$viewMode = strtolower(trim((string) ($_GET['view_mode'] ?? '')));
+$hasExplicitFilter = ($filterBranchId !== '' || $filterDomain !== '' || $filterStatus !== '' || $filterPriority !== '' || $filterQuery !== '');
+
+if ($viewMode === '') {
+    $viewMode = $hasExplicitFilter ? 'all' : 'pending';
+}
+
+$statusCounts = [
+    'pending'     => 0,
+    'submitted'   => 0,
+    'assigned'    => 0,
+    'in_progress' => 0,
+    'on_hold'     => 0,
+    'completed'   => 0,
+    'closed'      => 0,
+    'cancelled'   => 0,
+];
+
+foreach ($workOrders as $woCntRow) {
+    $stVal = strtolower((string) ($woCntRow['status'] ?? 'submitted'));
+    if (isset($statusCounts[$stVal])) {
+        $statusCounts[$stVal]++;
+    }
+    if (in_array($stVal, $activeStatuses, true)) {
+        $statusCounts['pending']++;
+    }
+}
+
+$visibleWorkOrders = array_values(array_filter($workOrders, static function (array $row) use ($viewMode, $activeStatuses, $doneStatuses, $filterStatus): bool {
+    $st = strtolower((string) ($row['status'] ?? 'submitted'));
+    if ($filterStatus !== '') {
+        return true;
+    }
+    if ($viewMode === 'pending') {
+        return in_array($st, $activeStatuses, true);
+    }
+    if ($viewMode === 'done') {
+        return in_array($st, $doneStatuses, true);
+    }
+    return true;
+}));
+
+$woStatusStripMap = [
+    'submitted'   => ['cls' => 'wo-st-submitted'],
+    'assigned'    => ['cls' => 'wo-st-assigned'],
+    'in_progress' => ['cls' => 'wo-st-in_progress'],
+    'on_hold'     => ['cls' => 'wo-st-on_hold'],
+    'completed'   => ['cls' => 'wo-st-completed'],
+    'closed'      => ['cls' => 'wo-st-closed'],
+    'cancelled'   => ['cls' => 'wo-st-cancelled'],
+];
+// WO_PENDING_FILTER_END
+
 $machineFilterRaw = trim((string) ($_GET['machine_code'] ?? ''));
 $machineFilterNorm = strtoupper(preg_replace('/\s+/', '', $machineFilterRaw));
 $machineHistoryGroups = [];
@@ -582,10 +638,72 @@ foreach ($workOrders as $rowItem) {
   <style>
     body { overflow-x: hidden; }
     .card, .card-body { min-width: 0; }
+  /* WO_STATUS_BAR_CSS_START */
+    .wo-st-submitted   { border-left: 4px solid #f59e0b !important; }
+    .wo-st-assigned    { border-left: 4px solid #0ea5e9 !important; }
+    .wo-st-in_progress { border-left: 4px solid #2563eb !important; }
+    .wo-st-on_hold     { border-left: 4px solid #64748b !important; }
+    .wo-st-completed   { border-left: 4px solid #16a34a !important; }
+    .wo-st-closed      { border-left: 4px solid #15803d !important; }
+    .wo-st-cancelled   { border-left: 4px solid #dc2626 !important; }
+    .wo-track-chip { cursor: pointer; transition: transform .12s ease, box-shadow .12s ease; }
+    .wo-track-chip:hover { transform: translateY(-1px); box-shadow: 0 2px 6px rgba(0,0,0,.08); }
+/* WO_STATUS_BAR_CSS_END */
   </style>
 </head>
 <body class="bg-light">
-<div id="wo-mobile-ux-bar" class="d-md-none d-flex gap-2 mb-3 sticky-top bg-light py-2" style="z-index:20"><button type="button" class="btn btn-outline-primary btn-sm flex-fill fw-semibold" id="btnWoTabCreate" onclick="woSwitchMobileSection('create')"><i class="fa-solid fa-plus-circle me-1"></i> แจ้งซ่อมใหม่</button><button type="button" class="btn btn-primary btn-sm flex-fill fw-semibold" id="btnWoTabList" onclick="woSwitchMobileSection('list')"><i class="fa-solid fa-list-check me-1"></i> รายการใบแจ้งซ่อม</button></div><script>function woSwitchMobileSection(m){if(window.innerWidth>=768)return;var c=document.querySelector('[data-wo-section="create"],#createWorkOrderCard,.wo-create-section');var l=document.querySelector('[data-wo-section="list"],#workOrderListCard,.wo-list-section');if(c&&l){c.classList.toggle('d-none',m!=='create');l.classList.toggle('d-none',m!=='list');}var bc=document.getElementById('btnWoTabCreate');var bl=document.getElementById('btnWoTabList');if(bc&&bl){bc.className='btn btn-sm flex-fill fw-semibold '+(m==='create'?'btn-primary':'btn-outline-primary');bl.className='btn btn-sm flex-fill fw-semibold '+(m==='list'?'btn-primary':'btn-outline-primary');}}document.addEventListener('DOMContentLoaded',function(){if(window.innerWidth<768)woSwitchMobileSection('list');});</script>
+<!-- WO_UX_START -->
+<div id="wo-mobile-ux-bar" class="d-lg-none d-flex gap-2 my-2 px-2 py-2 bg-white border-bottom sticky-top" style="z-index:1030;">
+  <button type="button" class="btn btn-outline-primary btn-sm flex-fill fw-semibold" id="btnWoTabCreate" onclick="window.woSwitchMobileSection&&window.woSwitchMobileSection('create')">แจ้งซ่อมใหม่</button>
+  <button type="button" class="btn btn-primary btn-sm flex-fill fw-semibold" id="btnWoTabList" onclick="window.woSwitchMobileSection&&window.woSwitchMobileSection('list')">รายการใบแจ้งซ่อม</button>
+</div>
+<script>
+(function(){
+  function getSecs(){
+    var c = document.querySelector('[data-wo-section="create"],#createWorkOrderCard,#createWorkOrderSection,.wo-create-section');
+    var l = document.querySelector('[data-wo-section="list"],#workOrderListCard,#workOrderListSection,.wo-list-section');
+    if(!c){
+      var els = document.querySelectorAll('h1,h2,h3,h4,h5,.card-header,.fw-bold,.fw-semibold,button,a,label,div');
+      for(var i=0;i<els.length;i++){
+        var t=(els[i].textContent||'').replace(/\s+/g,' ').trim();
+        if(t.indexOf('เปิดใบแจ้งซ่อมใหม่')!==-1){
+          var b=els[i].closest('.card,section,.box,.panel');
+          if(!b){var f=document.querySelector('form');b=f?(f.closest('.card,section,div')||f):els[i].parentElement;}
+          if(b && b.id!=='wo-mobile-ux-bar'){c=b;break;}
+        }
+      }
+    }
+    if(!l){
+      var lels = document.querySelectorAll('h1,h2,h3,h4,h5,.card-header,.fw-bold,.fw-semibold,div');
+      for(var j=0;j<lels.length;j++){
+        var lt=(lels[j].textContent||'').replace(/\s+/g,' ').trim();
+        if(lt.indexOf('รายการใบแจ้งซ่อม')!==-1 && lels[j].id!=='btnWoTabList'){
+          var lb=lels[j].closest('.card,section,.box,.panel');
+          if(!lb){var tb=document.querySelector('table');lb=tb?(tb.closest('.card,.table-responsive,section,div')||tb):lels[j].parentElement;}
+          if(lb && lb!==c && lb.id!=='wo-mobile-ux-bar'){l=lb;break;}
+        }
+      }
+    }
+    return {c:c,l:l};
+  }
+  function applyMode(mode){
+    var s=getSecs(),c=s.c,l=s.l,bc=document.getElementById('btnWoTabCreate'),bl=document.getElementById('btnWoTabList');
+    if(window.innerWidth>=992){if(c)c.classList.remove('d-none');if(l)l.classList.remove('d-none');return;}
+    if(c&&l&&c!==l){c.classList.toggle('d-none',mode!=='create');l.classList.toggle('d-none',mode!=='list');}
+    if(bc&&bl){
+      bc.className='btn btn-sm flex-fill fw-semibold '+(mode==='create'?'btn-primary':'btn-outline-primary');
+      bl.className='btn btn-sm flex-fill fw-semibold '+(mode==='list'?'btn-primary':'btn-outline-primary');
+    }
+  }
+  window.woSwitchMobileSection=function(mode){window.__woTab=mode;applyMode(mode);};
+  window.__woTab='list';
+  if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',function(){applyMode(window.__woTab);});
+  else applyMode(window.__woTab);
+  window.addEventListener('resize',function(){applyMode(window.__woTab);});
+})();
+</script>
+<!-- WO_UX_END -->
+
   <?php require __DIR__ . '/includes/nav.php'; ?>
 
   <main class="container-fluid px-3 px-md-4 pb-5">
@@ -727,7 +845,7 @@ foreach ($workOrders as $rowItem) {
         <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
           <span class="fw-bold">
             <i class="fa-solid fa-filter text-primary me-1"></i>
-            รายการใบแจ้งซ่อม (<?= count($workOrders) ?>)
+            รายการใบแจ้งซ่อม (แสดง <?= count($visibleWorkOrders) ?> / ทั้งหมด <?= count($workOrders) ?>)
           </span>
           <?php if ($hasActiveFilter): ?>
             <a href="/work_orders.php" class="btn btn-sm btn-outline-secondary">
@@ -790,13 +908,42 @@ foreach ($workOrders as $rowItem) {
         </form>
       </div>
 
+      <!-- WO_STATUS_TRACK_START -->
+<?php
+$totalAllWo = max(1, count($workOrders));
+$pctPending = (int) round(($statusCounts['pending'] / $totalAllWo) * 100);
+$pctProgress = (int) round((($statusCounts['assigned'] + $statusCounts['in_progress'] + $statusCounts['on_hold']) / $totalAllWo) * 100);
+$pctDone = (int) round((($statusCounts['completed'] + $statusCounts['closed']) / $totalAllWo) * 100);
+?>
+<div class="px-3 pt-3 pb-2 bg-light-subtle border-bottom">
+  <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-2">
+    <div class="d-flex flex-wrap gap-1 align-items-center small">
+      <span class="fw-semibold text-muted me-1"><i class="fa-solid fa-signal me-1"></i>ติดตามสถานะ:</span>
+      <a href="?view_mode=pending" class="badge rounded-pill text-decoration-none wo-track-chip <?= $viewMode === 'pending' && $filterStatus === '' ? 'bg-warning text-dark border border-dark' : 'bg-warning-subtle text-dark border' ?>">รอซ่อม/ค้างงาน (<?= (int) $statusCounts['pending'] ?>)</a>
+      <a href="?status=submitted" class="badge rounded-pill text-decoration-none wo-track-chip <?= $filterStatus === 'submitted' ? 'bg-warning text-dark border border-dark' : 'bg-light text-dark border' ?>">รอดำเนินการ (<?= (int) $statusCounts['submitted'] ?>)</a>
+      <a href="?status=in_progress" class="badge rounded-pill text-decoration-none wo-track-chip <?= $filterStatus === 'in_progress' ? 'bg-primary' : 'bg-primary-subtle text-dark border' ?>">กำลังซ่อม (<?= (int) $statusCounts['in_progress'] ?>)</a>
+      <a href="?status=on_hold" class="badge rounded-pill text-decoration-none wo-track-chip <?= $filterStatus === 'on_hold' ? 'bg-secondary' : 'bg-secondary-subtle text-dark border' ?>">รออะไหล่ (<?= (int) $statusCounts['on_hold'] ?>)</a>
+      <a href="?view_mode=done" class="badge rounded-pill text-decoration-none wo-track-chip <?= $viewMode === 'done' ? 'bg-success' : 'bg-success-subtle text-dark border' ?>">เสร็จ/ปิดงาน (<?= (int) ($statusCounts['completed'] + $statusCounts['closed']) ?>)</a>
+      <a href="?view_mode=all" class="badge rounded-pill text-decoration-none wo-track-chip <?= $viewMode === 'all' && $filterStatus === '' ? 'bg-dark' : 'bg-white text-dark border' ?>">ทั้งหมด (<?= count($workOrders) ?>)</a>
+    </div>
+    <div class="small text-muted">
+      โหมดปัจจุบัน: <strong><?= $filterStatus !== '' ? h($statusOptions[$filterStatus] ?? $filterStatus) : ($viewMode === 'pending' ? 'รอซ่อม/ค้างงาน' : ($viewMode === 'done' ? 'เสร็จ/ปิดงาน/ยกเลิก' : 'ทั้งหมด')) ?></strong>
+    </div>
+  </div>
+  <div class="progress" style="height: 6px;">
+    <div class="progress-bar bg-warning" style="width: <?= $pctPending ?>%"></div>
+    <div class="progress-bar bg-primary" style="width: <?= $pctProgress ?>%"></div>
+    <div class="progress-bar bg-success" style="width: <?= $pctDone ?>%"></div>
+  </div>
+</div>
+<!-- WO_STATUS_TRACK_END -->
       <div class="d-md-none list-group list-group-flush">
         <?php if (!$workOrders): ?>
           <div class="list-group-item text-center text-muted py-4 small">
             <?= $hasActiveFilter ? 'ไม่พบรายการใบแจ้งซ่อมที่ตรงกับเงื่อนไขการกรอง' : 'ยังไม่มีรายการใบแจ้งซ่อมในขอบเขตสาขาของคุณ' ?>
           </div>
         <?php else: ?>
-          <?php foreach ($workOrders as $wo): ?>
+          <?php foreach ($visibleWorkOrders as $wo): ?>
             <?php
               $wid = (string) $wo['id'];
               $woAtts = $attachmentsByWo[$wid] ?? [];
@@ -818,7 +965,7 @@ foreach ($workOrders as $rowItem) {
                 'attachments'    => $woAtts,
               ];
             ?>
-            <div class="list-group-item p-3">
+            <div class="list-group-item p-3 <?= h((string) ($woStatusStripMap[strtolower((string) ($wo['status'] ?? ''))]['cls'] ?? 'wo-st-submitted')) ?>">
               <div class="d-flex justify-content-between align-items-center gap-2 mb-1">
                 <span class="font-monospace fw-bold small text-primary"><?= h((string) $wo['wo_number']) ?></span>
                 <span class="badge bg-primary"><?= h($statusOptions[$stKey] ?? $stKey) ?></span>
@@ -889,7 +1036,7 @@ foreach ($workOrders as $rowItem) {
                 </td>
               </tr>
             <?php else: ?>
-              <?php foreach ($workOrders as $wo): ?>
+              <?php foreach ($visibleWorkOrders as $wo): ?>
                 <?php
                   $wid = (string) $wo['id'];
                   $woAtts = $attachmentsByWo[$wid] ?? [];
@@ -911,7 +1058,7 @@ foreach ($workOrders as $rowItem) {
                     'attachments'    => $woAtts,
                   ];
                 ?>
-                <tr>
+                <tr class="<?= h((string) ($woStatusStripMap[strtolower((string) ($wo['status'] ?? ''))]['cls'] ?? 'wo-st-submitted')) ?>">
                   <td class="font-monospace fw-semibold"><?= h((string) $wo['wo_number']) ?></td>
                   <td class="small"><?= h($branchDisplay) ?></td>
                   <td class="small">

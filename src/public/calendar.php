@@ -231,6 +231,66 @@ foreach ($events as $ev) {
     $eventsByDay[$dayKey][] = $ev;
 }
 
+// CAL_EXEC_SHORTCUTS_START
+$execWoBaseParams = array_filter([
+    'branch_id' => $branchFilter,
+    'domain'    => $categoryFilter,
+    'q'         => $searchQuery,
+], static fn($v): bool => $v !== '');
+
+$buildWoUrl = static function (array $extra = []) use ($execWoBaseParams): string {
+    $merged = array_merge($execWoBaseParams, $extra);
+    $qs = http_build_query($merged);
+    return 'work_orders.php' . ($qs !== '' ? '?' . $qs : '');
+};
+
+$buildCalUrl = static function (array $extra = []) use ($viewMode, $refDate, $branchFilter, $categoryFilter, $statusFilter, $searchQuery): string {
+    $base = array_filter([
+        'view'       => $viewMode,
+        'date'       => $refDate,
+        'branch_id'  => $branchFilter,
+        'category'   => $categoryFilter,
+        'status'     => $statusFilter,
+        'q'          => $searchQuery,
+    ], static fn($v): bool => $v !== '');
+    $qs = http_build_query(array_merge($base, $extra));
+    return 'calendar.php' . ($qs !== '' ? '?' . $qs : '');
+};
+
+$execShortcutMenu = [
+    [
+        'label' => 'ภาพรวมผู้บริหาร',
+        'url'   => 'index.php',
+        'class' => 'btn-dark',
+        'icon'  => '📊',
+    ],
+    [
+        'label' => 'ใบงานรอซ่อม/ค้างงาน',
+        'url'   => $buildWoUrl(['view_mode' => 'pending']),
+        'class' => 'btn-warning text-dark',
+        'icon'  => '⏳',
+    ],
+    [
+        'label' => 'ใบงานด่วน (High)',
+        'url'   => $buildWoUrl(['view_mode' => 'pending', 'priority' => 'high']),
+        'class' => 'btn-outline-danger',
+        'icon'  => '🚨',
+    ],
+    [
+        'label' => 'ปฏิทินรายสัปดาห์',
+        'url'   => $buildCalUrl(['view' => 'week']),
+        'class' => $viewMode === 'week' ? 'btn-primary' : 'btn-outline-primary',
+        'icon'  => '📅',
+    ],
+    [
+        'label' => 'ปฏิทินรายเดือน',
+        'url'   => $buildCalUrl(['view' => 'month']),
+        'class' => $viewMode === 'month' ? 'btn-primary' : 'btn-outline-primary',
+        'icon'  => '🗓️',
+    ],
+];
+// CAL_EXEC_SHORTCUTS_END
+
 function badgeClassByStatus(string $st): string {
     return match (strtolower($st)) {
         'overdue' => 'bg-danger text-white',
@@ -257,6 +317,24 @@ function badgeClassByStatus(string $st): string {
     </div>
     <a href="work_orders.php" class="btn btn-outline-primary btn-sm">ไปหน้าใบแจ้งซ่อม</a>
   </div>
+
+<!-- CAL_EXEC_SHORTCUTS_START -->
+  <div class="card border-0 shadow-sm mb-3 bg-white">
+    <div class="card-body py-2 px-3 d-flex flex-wrap align-items-center justify-content-between gap-2">
+      <div class="d-flex flex-wrap align-items-center gap-2">
+        <span class="small fw-semibold text-muted">เมนูลัดผู้บริหาร:</span>
+        <?php foreach ($execShortcutMenu as $shortcut): ?>
+          <a href="<?= htmlspecialchars((string) $shortcut['url']) ?>" class="btn btn-sm <?= htmlspecialchars((string) $shortcut['class']) ?>">
+            <span class="me-1"><?= (string) $shortcut['icon'] ?></span><?= htmlspecialchars((string) $shortcut['label']) ?>
+          </a>
+        <?php endforeach; ?>
+      </div>
+      <div class="small text-muted">
+        เชื่อมโยงใบงานซ่อมตามตัวกรองปัจจุบัน
+      </div>
+    </div>
+  </div>
+<!-- CAL_EXEC_SHORTCUTS_END -->
 
   <?php if ($flashMessage !== ''): ?>
     <div class="alert alert-success py-2"><?= htmlspecialchars($flashMessage) ?></div>
@@ -317,6 +395,20 @@ function badgeClassByStatus(string $st): string {
           <?php endforeach; ?>
         </select>
       </div>
+      <!-- CAL_CATEGORY_FILTER_START -->
+      <div class="col-md-2">
+        <label class="form-label small mb-1">สายงาน/หมวดหมู่</label>
+        <select name="category" class="form-select form-select-sm">
+          <option value="">ทุกสายงาน</option>
+          <option value="it" <?= strcasecmp($categoryFilter, 'it') === 0 ? 'selected' : '' ?>>IT</option>
+          <option value="facility" <?= strcasecmp($categoryFilter, 'facility') === 0 ? 'selected' : '' ?>>Facility</option>
+          <option value="machinery" <?= strcasecmp($categoryFilter, 'machinery') === 0 ? 'selected' : '' ?>>Machinery</option>
+          <option value="fleet" <?= strcasecmp($categoryFilter, 'fleet') === 0 ? 'selected' : '' ?>>Fleet</option>
+          <option value="central_task" <?= strcasecmp($categoryFilter, 'central_task') === 0 ? 'selected' : '' ?>>งานส่วนกลาง</option>
+          <option value="pm" <?= strcasecmp($categoryFilter, 'pm') === 0 ? 'selected' : '' ?>>PM</option>
+        </select>
+      </div>
+<!-- CAL_CATEGORY_FILTER_END -->
       <div class="col-md-2">
         <label class="form-label small mb-1">สถานะ</label>
         <select name="status" class="form-select form-select-sm">
@@ -328,11 +420,11 @@ function badgeClassByStatus(string $st): string {
           <option value="completed" <?= $statusFilter === 'completed' ? 'selected' : '' ?>>เสร็จสิ้น</option>
         </select>
       </div>
-      <div class="col-md-2">
+      <div class="col-md-3">
         <label class="form-label small mb-1">ค้นหา</label>
         <input type="text" name="q" value="<?= htmlspecialchars($searchQuery) ?>" class="form-control form-control-sm">
       </div>
-      <div class="col-md-2 d-flex gap-1">
+      <div class="col-md-3 d-flex gap-1">
         <button type="submit" class="btn btn-primary btn-sm w-100">กรอง</button>
         <a href="calendar.php" class="btn btn-outline-secondary btn-sm">ล้าง</a>
       </div>

@@ -2,6 +2,79 @@
 
 declare(strict_types=1);
 
+
+// EXEC_VIEW_LOGIC_START
+if (!isset($roleAudienceMode) || !is_string($roleAudienceMode) || $roleAudienceMode === '') {
+    $roleAudienceMode = !empty($isExecutive) ? 'executive' : 'it_admin';
+}
+$isExecutiveView = ($roleAudienceMode === 'executive');
+
+$execSummary = [
+    'total_wo'       => 0,
+    'pending_wo'     => 0,
+    'in_progress_wo' => 0,
+    'done_wo'        => 0,
+    'urgent_wo'      => 0,
+    'by_domain'      => [],
+    'by_branch'      => [],
+];
+
+if ($isExecutiveView && isset($pdo) && $pdo instanceof PDO) {
+    try {
+        $execOrgId = (string) ($orgId ?? ($user['organization_id'] ?? ''));
+        if ($execOrgId !== '') {
+            $sqlExec = "
+                SELECT
+                    COUNT(*) AS total_wo,
+                    COUNT(*) FILTER (WHERE LOWER(COALESCE(status, '')) IN ('submitted', 'assigned', 'on_hold')) AS pending_wo,
+                    COUNT(*) FILTER (WHERE LOWER(COALESCE(status, '')) = 'in_progress') AS in_progress_wo,
+                    COUNT(*) FILTER (WHERE LOWER(COALESCE(status, '')) IN ('completed', 'closed')) AS done_wo,
+                    COUNT(*) FILTER (WHERE LOWER(COALESCE(priority, '')) IN ('high', 'critical') AND LOWER(COALESCE(status, '')) NOT IN ('completed', 'closed', 'cancelled')) AS urgent_wo
+                FROM work_orders
+                WHERE organization_id = :org AND deleted_at IS NULL
+            ";
+            $stExec = $pdo->prepare($sqlExec);
+            $stExec->execute(['org' => $execOrgId]);
+            $agg = $stExec->fetch(PDO::FETCH_ASSOC);
+            if (is_array($agg)) {
+                $execSummary['total_wo']       = (int) ($agg['total_wo'] ?? 0);
+                $execSummary['pending_wo']     = (int) ($agg['pending_wo'] ?? 0);
+                $execSummary['in_progress_wo'] = (int) ($agg['in_progress_wo'] ?? 0);
+                $execSummary['done_wo']        = (int) ($agg['done_wo'] ?? 0);
+                $execSummary['urgent_wo']      = (int) ($agg['urgent_wo'] ?? 0);
+            }
+
+            $stDom = $pdo->prepare("
+                SELECT COALESCE(NULLIF(LOWER(TRIM(service_domain)), ''), 'other') AS dom,
+                       COUNT(*) FILTER (WHERE LOWER(COALESCE(status, '')) NOT IN ('completed', 'closed', 'cancelled')) AS open_cnt,
+                       COUNT(*) AS all_cnt
+                FROM work_orders
+                WHERE organization_id = :org AND deleted_at IS NULL
+                GROUP BY dom
+                ORDER BY open_cnt DESC, all_cnt DESC
+            ");
+            $stDom->execute(['org' => $execOrgId]);
+            $execSummary['by_domain'] = $stDom->fetchAll(PDO::FETCH_ASSOC) ?: [];
+
+            $stBr = $pdo->prepare("
+                SELECT COALESCE(b.code || ' - ' || b.name, b.name, wo.branch_id::text, 'ไม่ระบุสาขา') AS branch_label,
+                       COUNT(*) FILTER (WHERE LOWER(COALESCE(wo.status, '')) NOT IN ('completed', 'closed', 'cancelled')) AS open_cnt,
+                       COUNT(*) AS all_cnt
+                FROM work_orders wo
+                LEFT JOIN branches b ON b.id = wo.branch_id
+                WHERE wo.organization_id = :org AND wo.deleted_at IS NULL
+                GROUP BY branch_label
+                ORDER BY open_cnt DESC, all_cnt DESC
+                LIMIT 6
+            ");
+            $stBr->execute(['org' => $execOrgId]);
+            $execSummary['by_branch'] = $stBr->fetchAll(PDO::FETCH_ASSOC) ?: [];
+        }
+    } catch (Throwable $execErr) {
+        // คงค่าเริ่มต้นหากตารางหรือคอลัมน์ยังไม่อยู่ในบริบทนี้
+    }
+}
+// EXEC_VIEW_LOGIC_END
 require_once __DIR__ . '/includes/bootstrap.php';
 
 require_login();
@@ -284,9 +357,24 @@ try {
   <style>
     body { overflow-x: hidden; }
     .card, .card-body { min-width: 0; }
+  /* EXEC_VIEW_CSS_START */
+    .exec-hero-card {
+      background: linear-gradient(135deg, #0f172a 0%, #1e293b 60%, #1d4ed8 100%);
+      color: #fff;
+      border-radius: 14px;
+    }
+    .exec-kpi-card {
+      border: 0;
+      border-radius: 12px;
+      box-shadow: 0 2px 10px rgba(15, 23, 42, 0.06);
+    }
+    body.exec-audience-mode .ops-only-section {
+      display: none !important;
+    }
+/* EXEC_VIEW_CSS_END */
   </style>
 </head>
-<body class="bg-light">
+<body class="bg-light <?= !empty($isExecutiveView) ? 'exec-audience-mode' : '' ?>">
   <nav class="navbar navbar-expand-lg navbar-dark bg-dark mb-3 mb-md-4 shadow-sm">
     <div class="container-fluid px-3 px-md-4">
       <a class="navbar-brand fw-bold text-truncate" href="/index.php">
@@ -333,6 +421,140 @@ try {
   </nav>
 
   <main class="container-fluid px-3 px-md-4 pb-5">
+<!-- EXEC_VIEW_UI_START -->
+<?php if (!empty($isExecutiveView)): ?>
+<?php
+  $execTotal = max(1, (int) ($execSummary['total_wo'] ?? 0));
+  $execCloseRate = (int) round((((int) ($execSummary['done_wo'] ?? 0)) / $execTotal) * 100);
+  $execDomainLabels = [
+      'it'        => 'IT (ไอที/POS/ระบบ)',
+      'facility'  => 'Facility (อาคาร/แอร์/ไฟฟ้า)',
+      'machinery' => 'Machinery (เครื่องจักร)',
+      'fleet'     => 'Fleet (ยานพาหนะ)',
+      'other'     => 'อื่นๆ',
+  ];
+?>
+<div class="container-fluid px-3 px-md-4 pt-3 mb-3">
+  <div class="exec-hero-card p-4 shadow-sm mb-3">
+    <div class="d-flex flex-column flex-lg-row justify-content-between align-items-lg-center gap-3">
+      <div>
+        <span class="badge bg-warning text-dark mb-2"><i class="fa-solid fa-briefcase me-1"></i>มุมมองผู้บริหาร (Executive Overview)</span>
+        <h4 class="fw-bold mb-1">ภาพรวมสถานะงานซ่อมบำรุงองค์กร</h4>
+        <div class="small text-white-50">สรุปงานค้างซ่อม งานเร่งด่วน อัตราปิดงาน และภาระงานแยกตามสายงานและสาขา</div>
+      </div>
+      <div class="d-flex flex-wrap gap-2">
+        <a href="/work_orders.php" class="btn btn-warning btn-sm fw-semibold text-dark">
+          <i class="fa-solid fa-clipboard-list me-1"></i> ดูรายการใบแจ้งซ่อม
+        </a>
+        <?php if (file_exists(__DIR__ . '/calendar.php')): ?>
+          <a href="/calendar.php" class="btn btn-outline-light btn-sm">
+            <i class="fa-regular fa-calendar-days me-1"></i> ปฏิทินงาน
+          </a>
+        <?php endif; ?>
+      </div>
+    </div>
+  </div>
+
+  <div class="row g-3 mb-3">
+    <div class="col-6 col-lg-3">
+      <div class="card exec-kpi-card h-100 border-start border-4 border-warning">
+        <div class="card-body">
+          <div class="small text-muted">รอซ่อม / ค้างดำเนินการ</div>
+          <div class="fs-3 fw-bold text-dark mt-1"><?= (int) ($execSummary['pending_wo'] ?? 0) ?></div>
+          <div class="small text-muted">รวมรอรับเรื่อง/มอบหมาย/รออะไหล่</div>
+        </div>
+      </div>
+    </div>
+    <div class="col-6 col-lg-3">
+      <div class="card exec-kpi-card h-100 border-start border-4 border-primary">
+        <div class="card-body">
+          <div class="small text-muted">กำลังดำเนินการซ่อม</div>
+          <div class="fs-3 fw-bold text-primary mt-1"><?= (int) ($execSummary['in_progress_wo'] ?? 0) ?></div>
+          <div class="small text-muted">ทีมช่างกำลังแก้ไขหน้างาน</div>
+        </div>
+      </div>
+    </div>
+    <div class="col-6 col-lg-3">
+      <div class="card exec-kpi-card h-100 border-start border-4 border-danger">
+        <div class="card-body">
+          <div class="small text-muted">งานเร่งด่วนค้างอยู่ (High/Critical)</div>
+          <div class="fs-3 fw-bold text-danger mt-1"><?= (int) ($execSummary['urgent_wo'] ?? 0) ?></div>
+          <div class="small text-muted">ควรติดตามลำดับความสำคัญ</div>
+        </div>
+      </div>
+    </div>
+    <div class="col-6 col-lg-3">
+      <div class="card exec-kpi-card h-100 border-start border-4 border-success">
+        <div class="card-body">
+          <div class="small text-muted">อัตราปิดงานสำเร็จ</div>
+          <div class="fs-3 fw-bold text-success mt-1"><?= $execCloseRate ?>%</div>
+          <div class="small text-muted">เสร็จ/ปิดแล้ว <?= (int) ($execSummary['done_wo'] ?? 0) ?> / <?= (int) ($execSummary['total_wo'] ?? 0) ?> งาน</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="row g-3">
+    <div class="col-12 col-lg-6">
+      <div class="card exec-kpi-card h-100">
+        <div class="card-header bg-white fw-bold py-3">
+          <i class="fa-solid fa-layer-group text-primary me-1"></i> สรุปตามสายงานซ่อมบำรุง
+        </div>
+        <div class="card-body">
+          <?php if (empty($execSummary['by_domain'])): ?>
+            <div class="text-muted small">ยังไม่มีข้อมูลสรุปตามสายงาน</div>
+          <?php else: ?>
+            <?php foreach ($execSummary['by_domain'] as $dRow): ?>
+              <?php
+                $dKey = (string) ($dRow['dom'] ?? 'other');
+                $dLabel = $execDomainLabels[$dKey] ?? strtoupper($dKey);
+                $dOpen = (int) ($dRow['open_cnt'] ?? 0);
+                $dAll = max(1, (int) ($dRow['all_cnt'] ?? 0));
+                $dPct = (int) round(($dOpen / $dAll) * 100);
+              ?>
+              <div class="mb-2">
+                <div class="d-flex justify-content-between small mb-1">
+                  <span class="fw-semibold"><?= h($dLabel) ?></span>
+                  <span>ค้าง <strong><?= $dOpen ?></strong> / ทั้งหมด <?= (int) ($dRow['all_cnt'] ?? 0) ?></span>
+                </div>
+                <div class="progress" style="height: 6px;">
+                  <div class="progress-bar bg-warning" style="width: <?= $dPct ?>%"></div>
+                </div>
+              </div>
+            <?php endforeach; ?>
+          <?php endif; ?>
+        </div>
+      </div>
+    </div>
+
+    <div class="col-12 col-lg-6">
+      <div class="card exec-kpi-card h-100">
+        <div class="card-header bg-white fw-bold py-3">
+          <i class="fa-solid fa-store text-success me-1"></i> สาขาที่มีงานค้างสูงสุด
+        </div>
+        <div class="card-body">
+          <?php if (empty($execSummary['by_branch'])): ?>
+            <div class="text-muted small">ยังไม่มีข้อมูลสรุปตามสาขา</div>
+          <?php else: ?>
+            <ul class="list-group list-group-flush">
+              <?php foreach ($execSummary['by_branch'] as $bRow): ?>
+                <li class="list-group-item px-0 d-flex justify-content-between align-items-center">
+                  <span class="small fw-semibold text-break"><?= h((string) ($bRow['branch_label'] ?? '-')) ?></span>
+                  <span class="badge bg-warning-subtle text-dark border">
+                    ค้าง <?= (int) ($bRow['open_cnt'] ?? 0) ?> / <?= (int) ($bRow['all_cnt'] ?? 0) ?>
+                  </span>
+                </li>
+              <?php endforeach; ?>
+            </ul>
+          <?php endif; ?>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+<?php endif; ?>
+<!-- EXEC_VIEW_UI_END -->
+
     <?php if ($redisTestResult): ?>
       <div class="alert alert-<?= $redisTestResult['ok'] ? 'success' : 'danger' ?> alert-dismissible fade show" role="alert">
         <div class="text-break"><?= h($redisTestResult['msg']) ?></div>
