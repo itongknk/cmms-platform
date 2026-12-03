@@ -1,0 +1,575 @@
+<?php
+
+declare(strict_types=1);
+
+require_once __DIR__ . '/includes/bootstrap.php';
+
+require_login();
+
+$user = current_user();
+$orgId = (string) ($user['organization_id'] ?? '');
+$userId = (string) ($user['id'] ?? '');
+$hasAllBranches = !empty($user['has_all_branches']);
+$allowedBranchIds = array_values(array_filter(array_map('strval', (array) ($user['branch_ids'] ?? []))));
+
+$statusLabels = [
+    'submitted'   => 'รอดำเนินการ',
+    'assigned'    => 'มอบหมายช่างแล้ว',
+    'in_progress' => 'กำลังซ่อม',
+    'on_hold'     => 'รออะไหล่/พักงาน',
+    'completed'   => 'ซ่อมเสร็จแล้ว',
+    'closed'      => 'ปิดงานแล้ว',
+    'cancelled'   => 'ยกเลิก',
+];
+
+$redisTestResult = null;
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && (string) ($_POST['action'] ?? '') === 'test_redis') {
+    verify_csrf();
+    try {
+        $testKey = 'cmms:health:' . $userId;
+        $testVal = 'ok-' . date('His');
+        $setRes = redis_command(['SETEX', $testKey, '60', $testVal]);
+        if (empty($setRes['ok'])) {
+            throw new RuntimeException((string) ($setRes['message'] ?? 'SETEX failed'));
+        }
+        $getRes = redis_command(['GET', $testKey]);
+        $got = $getRes['message'] ?? $getRes['data'] ?? $getRes['result'] ?? $getRes['value'] ?? $getRes['response'] ?? null;
+        if (empty($getRes['ok']) && ($got === null || $got === '')) {
+            throw new RuntimeException((string) ($getRes['message'] ?? 'GET failed'));
+        }
+        $redisTestResult = ($got === $testVal)
+            ? ['ok' => true, 'msg' => "SET/GET สำเร็จ ({$testKey} = {$got})"]
+            : ['ok' => false, 'msg' => 'ค่าที่อ่านกลับมาจาก Redis ไม่ตรงกัน (' . json_encode($getRes) . ')'];
+    } catch (Throwable $e) {
+        $redisTestResult = ['ok' => false, 'msg' => 'Redis Error: ' . $e->getMessage()];
+    }
+}
+
+function table_exists(PDO $pdo, string $tableName): bool
+{
+    $stmt = $pdo->prepare(
+        "SELECT EXISTS (
+            SELECT 1 FROM information_schema.tables
+            WHERE table_schema = 'public' AND table_name = :t
+        )"
+    );
+    $stmt->execute(['t' => $tableName]);
+    return (bool) $stmt->fetchColumn();
+}
+
+function column_exists(PDO $pdo, string $tableName, string $columnName): bool
+{
+    $stmt = $pdo->prepare(
+        "SELECT EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = 'public' AND table_name = :t AND column_name = :c
+        )"
+    );
+    $stmt->execute(['t' => $tableName, 'c' => $columnName]);
+    return (bool) $stmt->fetchColumn();
+}
+
+$pdo = db();
+$pgVersion = 'PostgreSQL 16';
+$pgConnected = false;
+
+try {
+    $pgVersion = (string) ($pdo->query('SELECT version()')->fetchColumn() ?: 'PostgreSQL 16');
+    $pgConnected = true;
+} catch (Throwable $e) {
+    $pgConnected = false;
+}
+
+$redisReady = false;
+$redisPing = 'Unavailable';
+try {
+    $pingRes = redis_command(['PING']);
+    $redisReady = !empty($pingRes['ok']);
+    $val = $pingRes['message'] ?? $pingRes['data'] ?? $pingRes['result'] ?? $pingRes['value'] ?? $pingRes['response'] ?? null;
+    if (is_scalar($val) && (string) $val !== '') {
+        $redisPing = (string) $val;
+    } elseif ($redisReady) {
+        $redisPing = 'PONG';
+    } else {
+        $redisPing = (string) ($pingRes['message'] ?? 'Connection failed');
+    }
+} catch (Throwable $e) {
+    $redisPing = $e->getMessage();
+}
+
+$messagingTokenSet = trim(get_setting($orgId, 'line_channel_access_token', env_val('LINE_CHANNEL_ACCESS_TOKEN', ''))) !== '';
+$messagingSecretSet = trim(get_setting($orgId, 'line_channel_secret', env_val('LINE_CHANNEL_SECRET', ''))) !== '';
+$lineLoginIdVal = trim(get_setting($orgId, 'line_login_channel_id', env_val('LINE_LOGIN_CHANNEL_ID', '')));
+$lineLoginSecretSet = trim(get_setting($orgId, 'line_login_channel_secret', env_val('LINE_LOGIN_CHANNEL_SECRET', ''))) !== '';
+$lineLoginReady = preg_match('/^\d+$/', $lineLoginIdVal) === 1 && $lineLoginSecretSet;
+
+$counts = [
+    'branches' => 0,
+    'users' => 0,
+    'roles' => 0,
+    'assets' => 0,
+    'vehicles' => 0,
+    'work_orders' => 0,
+];
+
+try {
+    if (table_exists($pdo, 'branches')) {
+        if ($hasAllBranches) {
+            $s = $pdo->prepare('SELECT COUNT(*) FROM branches WHERE organization_id = :org AND deleted_at IS NULL');
+            $s->execute(['org' => $orgId]);
+            $counts['branches'] = (int) $s->fetchColumn();
+        } elseif ($allowedBranchIds) {
+            $ph = [];
+            $params = ['org' => $orgId];
+            foreach ($allowedBranchIds as $i => $bid) {
+                $k = ':b' . $i;
+                $ph[] = $k;
+                $params[$k] = $bid;
+            }
+            $s = $pdo->prepare(
+                'SELECT COUNT(*) FROM branches WHERE organization_id = :org AND deleted_at IS NULL AND id IN (' . implode(',', $ph) . ')'
+            );
+            $s->execute($params);
+            $counts['branches'] = (int) $s->fetchColumn();
+        }
+    }
+
+    if (table_exists($pdo, 'users')) {
+        $s = $pdo->prepare('SELECT COUNT(*) FROM users WHERE organization_id = :org AND deleted_at IS NULL');
+        $s->execute(['org' => $orgId]);
+        $counts['users'] = (int) $s->fetchColumn();
+    }
+
+    if (table_exists($pdo, 'roles')) {
+        $s = $pdo->prepare('SELECT COUNT(*) FROM roles WHERE organization_id = :org');
+        $s->execute(['org' => $orgId]);
+        $counts['roles'] = (int) $s->fetchColumn();
+    }
+
+    foreach (['assets', 'vehicles', 'work_orders'] as $tbl) {
+        if (table_exists($pdo, $tbl)) {
+            $sql = "SELECT COUNT(*) FROM {$tbl} WHERE organization_id = :org";
+            $params = ['org' => $orgId];
+            if (column_exists($pdo, $tbl, 'deleted_at')) {
+                $sql .= ' AND deleted_at IS NULL';
+            }
+            if (!$hasAllBranches && column_exists($pdo, $tbl, 'branch_id')) {
+                if ($allowedBranchIds) {
+                    $ph = [];
+                    foreach ($allowedBranchIds as $i => $bid) {
+                        $k = ':b' . $i;
+                        $ph[] = $k;
+                        $params[$k] = $bid;
+                    }
+                    $sql .= ' AND branch_id IN (' . implode(',', $ph) . ')';
+                } else {
+                    $sql .= ' AND 1 = 0';
+                }
+            }
+            $st = $pdo->prepare($sql);
+            $st->execute($params);
+            $counts[$tbl] = (int) $st->fetchColumn();
+        }
+    }
+} catch (Throwable $e) {
+    // คงค่าเริ่มต้นหาก schema บางส่วนยังไม่พร้อม
+}
+
+$domains = [
+    'it' => ['label' => 'IT & POS', 'icon' => 'fa-laptop-code', 'color' => 'primary', 'count' => 0],
+    'facility' => ['label' => 'Facility / อาคาร', 'icon' => 'fa-building-shield', 'color' => 'info', 'count' => 0],
+    'machinery' => ['label' => 'Machinery / เครื่องจักร', 'icon' => 'fa-gears', 'color' => 'warning', 'count' => 0],
+    'fleet' => ['label' => 'Fleet / ยานพาหนะ', 'icon' => 'fa-truck', 'color' => 'success', 'count' => 0],
+];
+
+$recentWorkOrders = [];
+try {
+    if (table_exists($pdo, 'work_orders')) {
+        $domainCol = column_exists($pdo, 'work_orders', 'service_domain')
+            ? "LOWER(COALESCE(service_domain::text, 'facility'))"
+            : "'facility'";
+
+        $sqlDomain = "SELECT {$domainCol} AS domain_key, COUNT(*) AS cnt FROM work_orders WHERE organization_id = :org";
+        $paramsDomain = ['org' => $orgId];
+        if (column_exists($pdo, 'work_orders', 'deleted_at')) {
+            $sqlDomain .= ' AND deleted_at IS NULL';
+        }
+        if (!$hasAllBranches && column_exists($pdo, 'work_orders', 'branch_id')) {
+            if ($allowedBranchIds) {
+                $ph = [];
+                foreach ($allowedBranchIds as $i => $bid) {
+                    $k = ':b' . $i;
+                    $ph[] = $k;
+                    $paramsDomain[$k] = $bid;
+                }
+                $sqlDomain .= ' AND branch_id IN (' . implode(',', $ph) . ')';
+            } else {
+                $sqlDomain .= ' AND 1 = 0';
+            }
+        }
+        $sqlDomain .= " GROUP BY {$domainCol}";
+        $stDomain = $pdo->prepare($sqlDomain);
+        $stDomain->execute($paramsDomain);
+        foreach ($stDomain->fetchAll() as $row) {
+            $dk = (string) ($row['domain_key'] ?? '');
+            if (isset($domains[$dk])) {
+                $domains[$dk]['count'] = (int) $row['cnt'];
+            }
+        }
+
+        $titleExpr = column_exists($pdo, 'work_orders', 'title')
+            ? "COALESCE(w.title, w.wo_number, 'ใบแจ้งซ่อม')"
+            : (column_exists($pdo, 'work_orders', 'wo_number') ? 'w.wo_number' : "'ใบแจ้งซ่อม'");
+        $woNumExpr = column_exists($pdo, 'work_orders', 'wo_number') ? "COALESCE(w.wo_number, '')" : "''";
+        $statusExpr = column_exists($pdo, 'work_orders', 'status') ? "COALESCE(w.status::text, 'submitted')" : "'submitted'";
+        $domExpr = column_exists($pdo, 'work_orders', 'service_domain') ? "LOWER(COALESCE(w.service_domain::text, 'facility'))" : "'facility'";
+        $createdExpr = column_exists($pdo, 'work_orders', 'created_at') ? 'w.created_at' : 'NOW()';
+
+        $sqlRecent = "SELECT w.id, {$woNumExpr} AS wo_number, {$titleExpr} AS title, {$domExpr} AS service_domain, {$statusExpr} AS status, {$createdExpr} AS created_at
+                      FROM work_orders w
+                      WHERE w.organization_id = :org";
+        $paramsRecent = ['org' => $orgId];
+        if (column_exists($pdo, 'work_orders', 'deleted_at')) {
+            $sqlRecent .= ' AND w.deleted_at IS NULL';
+        }
+        if (!$hasAllBranches && column_exists($pdo, 'work_orders', 'branch_id')) {
+            if ($allowedBranchIds) {
+                $ph = [];
+                foreach ($allowedBranchIds as $i => $bid) {
+                    $k = ':b' . $i;
+                    $ph[] = $k;
+                    $paramsRecent[$k] = $bid;
+                }
+                $sqlRecent .= ' AND w.branch_id IN (' . implode(',', $ph) . ')';
+            } else {
+                $sqlRecent .= ' AND 1 = 0';
+            }
+        }
+        $sqlRecent .= " ORDER BY {$createdExpr} DESC LIMIT 6";
+        $stRecent = $pdo->prepare($sqlRecent);
+        $stRecent->execute($paramsRecent);
+        $recentWorkOrders = $stRecent->fetchAll();
+    }
+} catch (Throwable $e) {
+    $recentWorkOrders = [];
+}
+
+$auditRows = [];
+try {
+    if (table_exists($pdo, 'audit_logs')) {
+        $stAudit = $pdo->prepare(
+            "SELECT a.action, a.entity_type, a.created_at,
+                    COALESCE(u.username, 'system') AS actor_name
+             FROM audit_logs a
+             LEFT JOIN users u ON u.id = a.actor_user_id
+             WHERE a.organization_id = :org
+             ORDER BY a.created_at DESC
+             LIMIT 10"
+        );
+        $stAudit->execute(['org' => $orgId]);
+        $auditRows = $stAudit->fetchAll();
+    }
+} catch (Throwable $e) {
+    $auditRows = [];
+}
+?>
+<!doctype html>
+<html lang="th">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ภาพรวมระบบ | Enterprise CMMS</title>
+  <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
+  <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.2/css/all.min.css" rel="stylesheet">
+  <style>
+    body { overflow-x: hidden; }
+    .card, .card-body { min-width: 0; }
+  </style>
+</head>
+<body class="bg-light">
+  <nav class="navbar navbar-expand-lg navbar-dark bg-dark mb-3 mb-md-4 shadow-sm">
+    <div class="container-fluid px-3 px-md-4">
+      <a class="navbar-brand fw-bold text-truncate" href="/index.php">
+        <i class="fa-solid fa-screwdriver-wrench text-info me-2"></i>Enterprise CMMS
+      </a>
+      <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#mainNav" aria-label="เปิดเมนู">
+        <span class="navbar-toggler-icon"></span>
+      </button>
+      <div class="collapse navbar-collapse" id="mainNav">
+        <ul class="navbar-nav me-auto mb-2 mb-lg-0">
+          <li class="nav-item">
+            <a class="nav-link active fw-semibold" href="/index.php"><i class="fa-solid fa-gauge-high me-1"></i> ภาพรวม</a>
+          </li>
+          <li class="nav-item">
+            <a class="nav-link" href="/work_orders.php"><i class="fa-solid fa-clipboard-list me-1"></i> ใบแจ้งซ่อม</a>
+          </li>
+          <?php if (can('org.manage') || can('identity.manage')): ?>
+            <li class="nav-item">
+              <a class="nav-link" href="/org_users.php"><i class="fa-solid fa-building-user me-1"></i> สาขาและผู้ใช้งาน</a>
+            </li>
+          <?php endif; ?>
+          <?php if (can('org.manage') || can('audit.view')): ?>
+            <li class="nav-item">
+              <a class="nav-link" href="/line_groups.php"><i class="fa-brands fa-line me-1"></i> กลุ่ม LINE</a>
+            </li>
+            <li class="nav-item">
+              <a class="nav-link" href="/settings.php"><i class="fa-solid fa-sliders me-1"></i> ตั้งค่าระบบและโทเคน</a>
+            </li>
+          <?php endif; ?>
+        </ul>
+        <div class="d-flex flex-column flex-lg-row align-items-lg-center gap-2 text-white pt-2 pt-lg-0 border-top border-lg-0 border-secondary">
+          <div class="text-start text-lg-end small">
+            <div class="fw-semibold text-break"><?= h((string) ($user['full_name'] ?? $user['username'] ?? 'User')) ?></div>
+            <div class="text-white-50 text-break" style="font-size: 0.75rem;">
+              <?= h((string) ($user['roles_label'] ?? '')) ?> · <?= h((string) ($user['organization_name'] ?? '')) ?>
+            </div>
+          </div>
+          <a href="/logout.php" class="btn btn-outline-light btn-sm align-self-start align-self-lg-center">
+            <i class="fa-solid fa-right-from-bracket me-1"></i> ออกจากระบบ
+          </a>
+        </div>
+      </div>
+    </div>
+  </nav>
+
+  <main class="container-fluid px-3 px-md-4 pb-5">
+    <?php if ($redisTestResult): ?>
+      <div class="alert alert-<?= $redisTestResult['ok'] ? 'success' : 'danger' ?> alert-dismissible fade show" role="alert">
+        <div class="text-break"><?= h($redisTestResult['msg']) ?></div>
+        <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
+      </div>
+    <?php endif; ?>
+
+    <div class="row g-3 mb-3 mb-md-4">
+      <div class="col-12 col-md-4">
+        <div class="card border-0 shadow-sm h-100">
+          <div class="card-body d-flex justify-content-between align-items-start gap-2">
+            <div class="min-w-0">
+              <div class="fw-bold text-dark mb-1">PostgreSQL 16 Database</div>
+              <span class="badge bg-<?= $pgConnected ? 'success' : 'danger' ?> mb-2">
+                <?= $pgConnected ? 'Connected' : 'Disconnected' ?>
+              </span>
+              <div class="small text-muted text-truncate" title="<?= h($pgVersion) ?>">
+                <?= h($pgVersion) ?>
+              </div>
+            </div>
+            <i class="fa-solid fa-database fa-2x text-primary opacity-75 flex-shrink-0"></i>
+          </div>
+        </div>
+      </div>
+
+      <div class="col-12 col-md-4">
+        <div class="card border-0 shadow-sm h-100">
+          <div class="card-body d-flex justify-content-between align-items-start gap-2">
+            <div class="min-w-0">
+              <div class="fw-bold text-dark mb-1">Redis 7 Cache / Queue</div>
+              <span class="badge bg-<?= $redisReady ? 'success' : 'danger' ?> mb-1">
+                <?= $redisReady ? 'Ready (' . h($redisPing) . ')' : 'Error' ?>
+              </span>
+              <div class="small text-muted mb-2 text-break"><?= h($redisPing) ?></div>
+              <form method="post" class="d-inline">
+                <input type="hidden" name="csrf_token" value="<?= h(csrf_token()) ?>">
+                <input type="hidden" name="action" value="test_redis">
+                <button type="submit" class="btn btn-primary btn-sm">
+                  <i class="fa-solid fa-bolt me-1"></i> ทดสอบ SET/GET บน Redis
+                </button>
+              </form>
+            </div>
+            <i class="fa-solid fa-layer-group fa-2x text-danger opacity-75 flex-shrink-0"></i>
+          </div>
+        </div>
+      </div>
+
+      <div class="col-12 col-md-4">
+        <div class="card border-0 shadow-sm h-100">
+          <div class="card-body d-flex justify-content-between align-items-start gap-2">
+            <div class="min-w-0">
+              <div class="fw-bold text-dark mb-1">LINE Integration Status</div>
+              <div class="small mb-1">
+                Messaging API:
+                <?php if ($messagingTokenSet && $messagingSecretSet): ?>
+                  <span class="badge bg-success">พร้อมส่งแจ้งเตือน</span>
+                <?php elseif ($messagingTokenSet): ?>
+                  <span class="badge bg-warning text-dark">มี Token (เช็ก Secret เพิ่ม)</span>
+                <?php else: ?>
+                  <span class="badge bg-secondary">ยังไม่ได้ตั้งค่า</span>
+                <?php endif; ?>
+              </div>
+              <div class="small mb-2">
+                LINE Login:
+                <?php if ($lineLoginReady): ?>
+                  <span class="badge bg-success">พร้อมใช้งาน</span>
+                <?php else: ?>
+                  <span class="badge bg-light text-muted border">ยังไม่ครบค่า ID/Secret</span>
+                <?php endif; ?>
+              </div>
+              <?php if (can('audit.view') || can('org.manage')): ?>
+                <a href="/settings.php" class="btn btn-outline-dark btn-sm">
+                  <i class="fa-solid fa-gear me-1"></i> ไปหน้าตั้งค่าโทเคน
+                </a>
+              <?php endif; ?>
+            </div>
+            <i class="fa-brands fa-line fa-2x text-success flex-shrink-0"></i>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="row g-2 g-md-3 mb-3 mb-md-4">
+      <div class="col-6 col-md-4 col-xl-2">
+        <div class="card border-0 shadow-sm h-100">
+          <div class="card-body p-3">
+            <div class="d-flex justify-content-between align-items-center small text-muted mb-1 gap-1">
+              <span class="text-truncate">สาขา (Branches)</span>
+              <i class="fa-solid fa-store text-primary flex-shrink-0"></i>
+            </div>
+            <div class="fs-4 fw-bold"><?= (int) $counts['branches'] ?></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="col-6 col-md-4 col-xl-2">
+        <div class="card border-0 shadow-sm h-100">
+          <div class="card-body p-3">
+            <div class="d-flex justify-content-between align-items-center small text-muted mb-1 gap-1">
+              <span class="text-truncate">ผู้ใช้งาน (Users)</span>
+              <i class="fa-solid fa-users text-info flex-shrink-0"></i>
+            </div>
+            <div class="fs-4 fw-bold"><?= (int) $counts['users'] ?></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="col-6 col-md-4 col-xl-2">
+        <div class="card border-0 shadow-sm h-100">
+          <div class="card-body p-3">
+            <div class="d-flex justify-content-between align-items-center small text-muted mb-1 gap-1">
+              <span class="text-truncate">บทบาท (Roles)</span>
+              <i class="fa-solid fa-user-shield text-secondary flex-shrink-0"></i>
+            </div>
+            <div class="fs-4 fw-bold"><?= (int) $counts['roles'] ?></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="col-6 col-md-4 col-xl-2">
+        <div class="card border-0 shadow-sm h-100">
+          <div class="card-body p-3">
+            <div class="d-flex justify-content-between align-items-center small text-muted mb-1 gap-1">
+              <span class="text-truncate">ทรัพย์สิน/เครื่อง</span>
+              <i class="fa-solid fa-gear text-warning flex-shrink-0"></i>
+            </div>
+            <div class="fs-4 fw-bold"><?= (int) $counts['assets'] ?></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="col-6 col-md-4 col-xl-2">
+        <div class="card border-0 shadow-sm h-100">
+          <div class="card-body p-3">
+            <div class="d-flex justify-content-between align-items-center small text-muted mb-1 gap-1">
+              <span class="text-truncate">ยานพาหนะ</span>
+              <i class="fa-solid fa-truck text-success flex-shrink-0"></i>
+            </div>
+            <div class="fs-4 fw-bold"><?= (int) $counts['vehicles'] ?></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="col-6 col-md-4 col-xl-2">
+        <div class="card border-0 shadow-sm h-100">
+          <div class="card-body p-3">
+            <div class="d-flex justify-content-between align-items-center small text-muted mb-1 gap-1">
+              <span class="text-truncate">ใบแจ้งซ่อม</span>
+              <i class="fa-solid fa-clipboard-list text-danger flex-shrink-0"></i>
+            </div>
+            <div class="fs-4 fw-bold"><?= (int) $counts['work_orders'] ?></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="row g-2 g-md-3 mb-3 mb-md-4">
+      <?php foreach ($domains as $dKey => $dInfo): ?>
+        <div class="col-6 col-lg-3">
+          <div class="card border-0 shadow-sm h-100">
+            <div class="card-body p-3 d-flex justify-content-between align-items-center gap-2">
+              <div class="min-w-0">
+                <div class="small text-muted text-truncate"><?= h($dInfo['label']) ?></div>
+                <div class="fs-5 fs-md-4 fw-bold"><?= (int) $dInfo['count'] ?> <span class="fs-6 fw-normal text-muted">งาน</span></div>
+              </div>
+              <span class="rounded-3 bg-<?= h($dInfo['color']) ?> bg-opacity-10 text-<?= h($dInfo['color']) ?> p-2 p-md-3 flex-shrink-0">
+                <i class="fa-solid <?= h($dInfo['icon']) ?>"></i>
+              </span>
+            </div>
+          </div>
+        </div>
+      <?php endforeach; ?>
+    </div>
+
+    <div class="row g-3 g-md-4">
+      <div class="col-12 col-lg-5">
+        <div class="card border-0 shadow-sm h-100">
+          <div class="card-header bg-white fw-bold py-3 d-flex justify-content-between align-items-center gap-2">
+            <span class="text-truncate"><i class="fa-solid fa-wrench me-1 text-primary"></i> ใบแจ้งซ่อมล่าสุด</span>
+            <a href="/work_orders.php" class="btn btn-sm btn-outline-primary flex-shrink-0">ดูทั้งหมด</a>
+          </div>
+          <div class="list-group list-group-flush">
+            <?php if (!$recentWorkOrders): ?>
+              <div class="list-group-item text-center text-muted py-4 small">ยังไม่มีรายการใบแจ้งซ่อมในขอบเขตสาขาของคุณ</div>
+            <?php else: ?>
+              <?php foreach ($recentWorkOrders as $wo): ?>
+                <?php
+                  $stCode = (string) ($wo['status'] ?? 'submitted');
+                  $stText = $statusLabels[$stCode] ?? $stCode;
+                  $dmCode = strtolower((string) ($wo['service_domain'] ?? 'facility'));
+                  $dmText = $domains[$dmCode]['label'] ?? strtoupper($dmCode);
+                ?>
+                <div class="list-group-item py-3">
+                  <div class="d-flex justify-content-between align-items-start gap-2 mb-1">
+                    <div class="small fw-semibold text-break">
+                      <?php if (!empty($wo['wo_number'])): ?>
+                        <span class="font-monospace text-muted me-1"><?= h((string) $wo['wo_number']) ?></span>
+                      <?php endif; ?>
+                      <?= h((string) $wo['title']) ?>
+                    </div>
+                    <span class="badge bg-primary flex-shrink-0"><?= h($stText) ?></span>
+                  </div>
+                  <div class="small text-muted"><?= h($dmText) ?></div>
+                </div>
+              <?php endforeach; ?>
+            <?php endif; ?>
+          </div>
+        </div>
+      </div>
+
+      <div class="col-12 col-lg-7">
+        <div class="card border-0 shadow-sm h-100">
+          <div class="card-header bg-white fw-bold py-3">
+            <i class="fa-solid fa-clock-rotate-left me-1 text-secondary"></i> ประวัติการใช้งานล่าสุด (Audit Logs)
+          </div>
+          <div class="list-group list-group-flush">
+            <?php if (!$auditRows): ?>
+              <div class="list-group-item text-center text-muted py-4 small">ยังไม่มีบันทึก Audit Logs</div>
+            <?php else: ?>
+              <?php foreach ($auditRows as $log): ?>
+                <div class="list-group-item py-2 px-3">
+                  <div class="d-flex flex-wrap justify-content-between align-items-center gap-1">
+                    <span class="text-danger fw-semibold small text-break"><?= h((string) $log['action']) ?></span>
+                    <span class="small text-muted"><?= h((string) $log['created_at']) ?></span>
+                  </div>
+                  <div class="small text-muted">
+                    Entity: <strong><?= h((string) $log['entity_type']) ?></strong> · Actor: <?= h((string) $log['actor_name']) ?>
+                  </div>
+                </div>
+              <?php endforeach; ?>
+            <?php endif; ?>
+          </div>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
+</body>
+</html>

@@ -168,7 +168,7 @@ try {
             ['line_user_id' => $lineUserId]
         );
 
-        header('Location: /index.php');
+        header('Location: /work_orders.php');
         exit;
     }
 

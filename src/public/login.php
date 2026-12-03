@@ -5,7 +5,7 @@ declare(strict_types=1);
 require_once __DIR__ . '/includes/bootstrap.php';
 
 if (current_user()) {
-    header('Location: /index.php');
+    header('Location: /work_orders.php');
     exit;
 }
 
@@ -177,7 +177,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
 
         complete_user_login($user, $bindLineUserId !== '' ? $bindLineUserId : null);
-        header('Location: /index.php');
+        header('Location: /work_orders.php');
         exit;
     } catch (Throwable $e) {
         $error = $e->getMessage();

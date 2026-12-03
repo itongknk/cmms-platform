@@ -104,7 +104,7 @@ $checkExisting->execute(['org' => $orgId, 'lid' => $lineUserId]);
 if ($existingUserId = $checkExisting->fetchColumn()) {
     unset($_SESSION['pending_line_profile']);
     complete_line_session_login(db(), (string) $existingUserId, $lineDisplayName, $lineUserId);
-    header('Location: /index.php');
+    header('Location: /work_orders.php');
     exit;
 }
 
@@ -294,7 +294,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         ]);
 
         complete_line_session_login($pdo, $newUserId, $formData['full_name'], $lineUserId);
-        header('Location: /index.php');
+        header('Location: /work_orders.php');
         exit;
     } catch (Throwable $e) {
         if (db()->inTransaction()) {

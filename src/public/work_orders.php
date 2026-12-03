@@ -585,6 +585,7 @@ foreach ($workOrders as $rowItem) {
   </style>
 </head>
 <body class="bg-light">
+<div id="wo-mobile-ux-bar" class="d-md-none d-flex gap-2 mb-3 sticky-top bg-light py-2" style="z-index:20"><button type="button" class="btn btn-outline-primary btn-sm flex-fill fw-semibold" id="btnWoTabCreate" onclick="woSwitchMobileSection('create')"><i class="fa-solid fa-plus-circle me-1"></i> แจ้งซ่อมใหม่</button><button type="button" class="btn btn-primary btn-sm flex-fill fw-semibold" id="btnWoTabList" onclick="woSwitchMobileSection('list')"><i class="fa-solid fa-list-check me-1"></i> รายการใบแจ้งซ่อม</button></div><script>function woSwitchMobileSection(m){if(window.innerWidth>=768)return;var c=document.querySelector('[data-wo-section="create"],#createWorkOrderCard,.wo-create-section');var l=document.querySelector('[data-wo-section="list"],#workOrderListCard,.wo-list-section');if(c&&l){c.classList.toggle('d-none',m!=='create');l.classList.toggle('d-none',m!=='list');}var bc=document.getElementById('btnWoTabCreate');var bl=document.getElementById('btnWoTabList');if(bc&&bl){bc.className='btn btn-sm flex-fill fw-semibold '+(m==='create'?'btn-primary':'btn-outline-primary');bl.className='btn btn-sm flex-fill fw-semibold '+(m==='list'?'btn-primary':'btn-outline-primary');}}document.addEventListener('DOMContentLoaded',function(){if(window.innerWidth<768)woSwitchMobileSection('list');});</script>
   <?php require __DIR__ . '/includes/nav.php'; ?>
 
   <main class="container-fluid px-3 px-md-4 pb-5">
