@@ -81,7 +81,7 @@ function detect_flexible_intent(string $rawText): ?string
         return 'login';
     }
 
-    $repairExact = ['แจ้งซ่อม', 'แจ้ง', 'ซ่อม', 'ใบแจ้งซ่อม', 'work order', 'work_orders', 'ซ่อมด่วน', 'แจ้งซ่อมด่วน'];
+    $repairExact = ['แจ้งซ่อม', 'แจ้ง', 'ซ่อม', 'ใบแจ้งซ่อม', 'work order', 'work_orders', 'ซ่อมด่วน', 'แจ้งซ่อมด่วน', 'เมนู', 'help', 'ช่วยเหลือ'];
     if (in_array($text, $repairExact, true)) {
         return 'repair';
     }
@@ -179,7 +179,7 @@ $scheme = detect_webhook_scheme();
 $host = (string) ($_SERVER['HTTP_HOST'] ?? 'localhost:8080');
 $baseUrl = $scheme . '://' . $host;
 $workOrdersUrl = $baseUrl . '/work_orders.php';
-$loginUrl = $baseUrl . '/login.php';
+$lineLoginUrl = $baseUrl . '/login.php?action=line_login';
 
 foreach ($payload['events'] as $event) {
     if (!is_array($event)) {
@@ -207,7 +207,7 @@ foreach ($payload['events'] as $event) {
             $uStmt = db()->prepare(
                 'SELECT id, organization_id
                  FROM users
-                 WHERE line_user_id = :luid AND deleted_at IS NULL AND status = \'active\'
+                 WHERE line_user_id = :luid AND deleted_at IS NULL AND status = 'active'
                  LIMIT 1'
             );
             $uStmt->execute(['luid' => $lineUserId]);
@@ -245,26 +245,24 @@ foreach ($payload['events'] as $event) {
     $replyToken = (string) ($event['replyToken'] ?? '');
     $intent = ($eventType === 'message' && $msgType === 'text') ? detect_flexible_intent($rawText) : null;
 
-    @file_put_contents(
-        '/tmp/last_line_debug.txt',
-        json_encode([
-            'eventType' => $eventType,
-            'msgType' => $msgType,
-            'rawText' => $rawText,
-            'intent' => $intent,
-            'hasReplyToken' => $replyToken !== '',
-            'matchedUserId' => $matchedUserId,
-        ], JSON_UNESCAPED_UNICODE) . "\n",
-        FILE_APPEND
-    );
-
-    if ($intent !== null && $replyToken !== '') {
+    if ($replyToken !== '' && ($eventType === 'follow' || $intent !== null)) {
         $accessToken = resolve_line_access_token($matchedOrgId);
-        if ($accessToken === '') {
-            @file_put_contents('/tmp/last_line_debug.txt', "missing access token\n", FILE_APPEND);
-        } else {
-            if ($intent === 'login' || $matchedUserId === null) {
-                $replyText = "บัญชี LINE นี้ยังไม่ได้ลงทะเบียนหรือผูกกับระบบ CMMS\nกรุณาลงทะเบียน / เข้าสู่ระบบเพื่อผูกบัญชี LINE ก่อนใช้งานที่นี่ครับ:\n" . $loginUrl;
+        if ($accessToken !== '') {
+            if ($eventType === 'follow') {
+                if ($matchedUserId === null) {
+                    $replyText = "ยินดีต้อนรับสู่ระบบแจ้งซ่อม CMMS ครับ 👋\n"
+                        . "เริ่มต้นใช้งานง่ายๆ ใน 2 ขั้นตอน:\n"
+                        . "1) กดลิงก์ด้านล่างเพื่อลงทะเบียน / ผูกบัญชี LINE ครั้งแรก\n"
+                        . "2) เลือกสาขาและกดยืนยัน จากนั้นเปิดใบแจ้งซ่อมและรับแจ้งเตือนสถานะผ่านแชตนี้ได้ทันที\n\n"
+                        . "👉 ลงทะเบียน / เข้าสู่ระบบด้วย LINE:\n" . $lineLoginUrl;
+                } else {
+                    $replyText = "ยินดีต้อนรับกลับมาครับ 👋 บัญชี LINE ของคุณผูกกับระบบ CMMS เรียบร้อยแล้ว\n"
+                        . "สามารถเปิดใบแจ้งซ่อมได้ทันทีที่นี่ครับ:\n" . $workOrdersUrl;
+                }
+            } elseif ($intent === 'login' || $matchedUserId === null) {
+                $replyText = "บัญชี LINE นี้ยังไม่ได้ลงทะเบียนหรือผูกกับระบบ CMMS\n"
+                    . "กดลิงก์ด้านล่างเพื่อลงทะเบียนด้วย LINE (ใช้เวลาไม่ถึง 1 นาที) แล้วเริ่มแจ้งซ่อมได้ทันทีครับ:\n"
+                    . $lineLoginUrl;
             } else {
                 $replyText = "เปิดหน้าแจ้งซ่อมระบบ CMMS ได้ที่นี่ครับ:\n" . $workOrdersUrl;
             }
@@ -272,7 +270,6 @@ foreach ($payload['events'] as $event) {
             $errDetail = null;
             if (send_line_reply_text($replyToken, $accessToken, $replyText, $errDetail)) {
                 $replied++;
-                @file_put_contents('/tmp/last_line_debug.txt', "reply ok\n", FILE_APPEND);
             } else {
                 @file_put_contents('/tmp/last_line_debug.txt', 'reply failed: ' . (string) $errDetail . "\n", FILE_APPEND);
             }

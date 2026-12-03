@@ -12,6 +12,16 @@ $userId = (string) ($user['id'] ?? '');
 $hasAllBranches = !empty($user['has_all_branches']);
 $allowedBranchIds = array_values(array_filter(array_map('strval', (array) ($user['branch_ids'] ?? []))));
 
+$statusLabels = [
+    'submitted'   => 'รอดำเนินการ',
+    'assigned'    => 'มอบหมายช่างแล้ว',
+    'in_progress' => 'กำลังซ่อม',
+    'on_hold'     => 'รออะไหล่/พักงาน',
+    'completed'   => 'ซ่อมเสร็จแล้ว',
+    'closed'      => 'ปิดงานแล้ว',
+    'cancelled'   => 'ยกเลิก',
+];
+
 $redisTestResult = null;
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && (string) ($_POST['action'] ?? '') === 'test_redis') {
     verify_csrf();
@@ -34,9 +44,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && (string) ($_POST['action'] ?? '') =
         $redisTestResult = ['ok' => false, 'msg' => 'Redis Error: ' . $e->getMessage()];
     }
 }
-/**
- * ตรวจสอบว่ามีตารางอยู่ใน schema public หรือไม่ เพื่อป้องกัน SQL error กรณีตารางยังไม่ถูกสร้าง
- */
+
 function table_exists(PDO $pdo, string $tableName): bool
 {
     $stmt = $pdo->prepare(
@@ -49,9 +57,6 @@ function table_exists(PDO $pdo, string $tableName): bool
     return (bool) $stmt->fetchColumn();
 }
 
-/**
- * ตรวจสอบว่ามีคอลัมน์อยู่ในตารางหรือไม่
- */
 function column_exists(PDO $pdo, string $tableName, string $columnName): bool
 {
     $stmt = $pdo->prepare(
@@ -92,14 +97,12 @@ try {
     $redisPing = $e->getMessage();
 }
 
-// ตรวจสอบสถานะการตั้งค่า LINE
 $messagingTokenSet = trim(get_setting($orgId, 'line_channel_access_token', env_val('LINE_CHANNEL_ACCESS_TOKEN', ''))) !== '';
 $messagingSecretSet = trim(get_setting($orgId, 'line_channel_secret', env_val('LINE_CHANNEL_SECRET', ''))) !== '';
 $lineLoginIdVal = trim(get_setting($orgId, 'line_login_channel_id', env_val('LINE_LOGIN_CHANNEL_ID', '')));
 $lineLoginSecretSet = trim(get_setting($orgId, 'line_login_channel_secret', env_val('LINE_LOGIN_CHANNEL_SECRET', ''))) !== '';
 $lineLoginReady = preg_match('/^\d+$/', $lineLoginIdVal) === 1 && $lineLoginSecretSet;
 
-// นับจำนวนข้อมูลหลักตามขอบเขตสาขา
 $counts = [
     'branches' => 0,
     'users' => 0,
@@ -172,7 +175,6 @@ try {
     // คงค่าเริ่มต้นหาก schema บางส่วนยังไม่พร้อม
 }
 
-// สรุปตามสายงานช่าง (IT, Facility, Machinery, Fleet) หากมีตาราง work_orders
 $domains = [
     'it' => ['label' => 'IT & POS', 'icon' => 'fa-laptop-code', 'color' => 'primary', 'count' => 0],
     'facility' => ['label' => 'Facility / อาคาร', 'icon' => 'fa-building-shield', 'color' => 'info', 'count' => 0],
@@ -184,8 +186,8 @@ $recentWorkOrders = [];
 try {
     if (table_exists($pdo, 'work_orders')) {
         $domainCol = column_exists($pdo, 'work_orders', 'service_domain')
-            ? 'LOWER(COALESCE(service_domain, \'facility\'))'
-            : '\'facility\'';
+            ? "LOWER(COALESCE(service_domain::text, 'facility'))"
+            : "'facility'";
 
         $sqlDomain = "SELECT {$domainCol} AS domain_key, COUNT(*) AS cnt FROM work_orders WHERE organization_id = :org";
         $paramsDomain = ['org' => $orgId];
@@ -216,13 +218,14 @@ try {
         }
 
         $titleExpr = column_exists($pdo, 'work_orders', 'title')
-            ? 'COALESCE(w.title, w.code, \'ใบแจ้งซ่อม\')'
-            : (column_exists($pdo, 'work_orders', 'code') ? 'w.code' : '\'ใบแจ้งซ่อม\'');
-        $statusExpr = column_exists($pdo, 'work_orders', 'status') ? 'COALESCE(w.status, \'open\')' : '\'open\'';
-        $domExpr = column_exists($pdo, 'work_orders', 'service_domain') ? 'COALESCE(w.service_domain, \'-\')' : '\'-\'';
+            ? "COALESCE(w.title, w.wo_number, 'ใบแจ้งซ่อม')"
+            : (column_exists($pdo, 'work_orders', 'wo_number') ? 'w.wo_number' : "'ใบแจ้งซ่อม'");
+        $woNumExpr = column_exists($pdo, 'work_orders', 'wo_number') ? "COALESCE(w.wo_number, '')" : "''";
+        $statusExpr = column_exists($pdo, 'work_orders', 'status') ? "COALESCE(w.status::text, 'submitted')" : "'submitted'";
+        $domExpr = column_exists($pdo, 'work_orders', 'service_domain') ? "LOWER(COALESCE(w.service_domain::text, 'facility'))" : "'facility'";
         $createdExpr = column_exists($pdo, 'work_orders', 'created_at') ? 'w.created_at' : 'NOW()';
 
-        $sqlRecent = "SELECT w.id, {$titleExpr} AS title, {$domExpr} AS service_domain, {$statusExpr} AS status, {$createdExpr} AS created_at
+        $sqlRecent = "SELECT w.id, {$woNumExpr} AS wo_number, {$titleExpr} AS title, {$domExpr} AS service_domain, {$statusExpr} AS status, {$createdExpr} AS created_at
                       FROM work_orders w
                       WHERE w.organization_id = :org";
         $paramsRecent = ['org' => $orgId];
@@ -251,18 +254,17 @@ try {
     $recentWorkOrders = [];
 }
 
-// ดึง Audit Logs ล่าสุด
 $auditRows = [];
 try {
     if (table_exists($pdo, 'audit_logs')) {
         $stAudit = $pdo->prepare(
-            'SELECT a.action, a.entity_type, a.created_at,
-                    COALESCE(u.username, \'system\') AS actor_name
+            "SELECT a.action, a.entity_type, a.created_at,
+                    COALESCE(u.username, 'system') AS actor_name
              FROM audit_logs a
              LEFT JOIN users u ON u.id = a.actor_user_id
-             WHERE a.organization_id = :org OR a.organization_id IS NULL
+             WHERE a.organization_id = :org
              ORDER BY a.created_at DESC
-             LIMIT 10'
+             LIMIT 10"
         );
         $stAudit->execute(['org' => $orgId]);
         $auditRows = $stAudit->fetchAll();
@@ -279,14 +281,18 @@ try {
   <title>ภาพรวมระบบ | Enterprise CMMS</title>
   <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
   <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.2/css/all.min.css" rel="stylesheet">
+  <style>
+    body { overflow-x: hidden; }
+    .card, .card-body { min-width: 0; }
+  </style>
 </head>
 <body class="bg-light">
-  <nav class="navbar navbar-expand-lg navbar-dark bg-dark mb-4 shadow-sm">
-    <div class="container-fluid px-4">
-      <a class="navbar-brand fw-bold" href="/index.php">
+  <nav class="navbar navbar-expand-lg navbar-dark bg-dark mb-3 mb-md-4 shadow-sm">
+    <div class="container-fluid px-3 px-md-4">
+      <a class="navbar-brand fw-bold text-truncate" href="/index.php">
         <i class="fa-solid fa-screwdriver-wrench text-info me-2"></i>Enterprise CMMS
       </a>
-      <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#mainNav">
+      <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#mainNav" aria-label="เปิดเมนู">
         <span class="navbar-toggler-icon"></span>
       </button>
       <div class="collapse navbar-collapse" id="mainNav">
@@ -294,25 +300,31 @@ try {
           <li class="nav-item">
             <a class="nav-link active fw-semibold" href="/index.php"><i class="fa-solid fa-gauge-high me-1"></i> ภาพรวม</a>
           </li>
+          <li class="nav-item">
+            <a class="nav-link" href="/work_orders.php"><i class="fa-solid fa-clipboard-list me-1"></i> ใบแจ้งซ่อม</a>
+          </li>
           <?php if (can('org.manage') || can('identity.manage')): ?>
             <li class="nav-item">
               <a class="nav-link" href="/org_users.php"><i class="fa-solid fa-building-user me-1"></i> สาขาและผู้ใช้งาน</a>
             </li>
           <?php endif; ?>
-          <?php if (can('audit.view') || can('org.manage')): ?>
+          <?php if (can('org.manage') || can('audit.view')): ?>
+            <li class="nav-item">
+              <a class="nav-link" href="/line_groups.php"><i class="fa-brands fa-line me-1"></i> กลุ่ม LINE</a>
+            </li>
             <li class="nav-item">
               <a class="nav-link" href="/settings.php"><i class="fa-solid fa-sliders me-1"></i> ตั้งค่าระบบและโทเคน</a>
             </li>
           <?php endif; ?>
         </ul>
-        <div class="d-flex align-items-center gap-3 text-white">
-          <div class="text-end small">
-            <div class="fw-semibold"><?= h((string) ($user['full_name'] ?? $user['username'] ?? 'User')) ?></div>
-            <div class="text-white-50" style="font-size: 0.75rem;">
+        <div class="d-flex flex-column flex-lg-row align-items-lg-center gap-2 text-white pt-2 pt-lg-0 border-top border-lg-0 border-secondary">
+          <div class="text-start text-lg-end small">
+            <div class="fw-semibold text-break"><?= h((string) ($user['full_name'] ?? $user['username'] ?? 'User')) ?></div>
+            <div class="text-white-50 text-break" style="font-size: 0.75rem;">
               <?= h((string) ($user['roles_label'] ?? '')) ?> · <?= h((string) ($user['organization_name'] ?? '')) ?>
             </div>
           </div>
-          <a href="/logout.php" class="btn btn-outline-light btn-sm">
+          <a href="/logout.php" class="btn btn-outline-light btn-sm align-self-start align-self-lg-center">
             <i class="fa-solid fa-right-from-bracket me-1"></i> ออกจากระบบ
           </a>
         </div>
@@ -320,42 +332,41 @@ try {
     </div>
   </nav>
 
-  <main class="container-fluid px-4 pb-5">
+  <main class="container-fluid px-3 px-md-4 pb-5">
     <?php if ($redisTestResult): ?>
       <div class="alert alert-<?= $redisTestResult['ok'] ? 'success' : 'danger' ?> alert-dismissible fade show" role="alert">
-        <?= h($redisTestResult['msg']) ?>
+        <div class="text-break"><?= h($redisTestResult['msg']) ?></div>
         <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
       </div>
     <?php endif; ?>
 
-    <!-- แถวที่ 1: สถานะฐานข้อมูล, Cache/Queue และ LINE Integration -->
-    <div class="row g-3 mb-4">
-      <div class="col-md-4">
+    <div class="row g-3 mb-3 mb-md-4">
+      <div class="col-12 col-md-4">
         <div class="card border-0 shadow-sm h-100">
-          <div class="card-body d-flex justify-content-between align-items-start">
-            <div>
+          <div class="card-body d-flex justify-content-between align-items-start gap-2">
+            <div class="min-w-0">
               <div class="fw-bold text-dark mb-1">PostgreSQL 16 Database</div>
               <span class="badge bg-<?= $pgConnected ? 'success' : 'danger' ?> mb-2">
                 <?= $pgConnected ? 'Connected' : 'Disconnected' ?>
               </span>
-              <div class="small text-muted text-truncate" style="max-width: 280px;" title="<?= h($pgVersion) ?>">
+              <div class="small text-muted text-truncate" title="<?= h($pgVersion) ?>">
                 <?= h($pgVersion) ?>
               </div>
             </div>
-            <i class="fa-solid fa-database fa-2x text-primary opacity-75"></i>
+            <i class="fa-solid fa-database fa-2x text-primary opacity-75 flex-shrink-0"></i>
           </div>
         </div>
       </div>
 
-      <div class="col-md-4">
+      <div class="col-12 col-md-4">
         <div class="card border-0 shadow-sm h-100">
-          <div class="card-body d-flex justify-content-between align-items-start">
-            <div>
+          <div class="card-body d-flex justify-content-between align-items-start gap-2">
+            <div class="min-w-0">
               <div class="fw-bold text-dark mb-1">Redis 7 Cache / Queue</div>
               <span class="badge bg-<?= $redisReady ? 'success' : 'danger' ?> mb-1">
                 <?= $redisReady ? 'Ready (' . h($redisPing) . ')' : 'Error' ?>
               </span>
-              <div class="small text-muted mb-2"><?= h($redisPing) ?></div>
+              <div class="small text-muted mb-2 text-break"><?= h($redisPing) ?></div>
               <form method="post" class="d-inline">
                 <input type="hidden" name="csrf_token" value="<?= h(csrf_token()) ?>">
                 <input type="hidden" name="action" value="test_redis">
@@ -364,15 +375,15 @@ try {
                 </button>
               </form>
             </div>
-            <i class="fa-solid fa-layer-group fa-2x text-danger opacity-75"></i>
+            <i class="fa-solid fa-layer-group fa-2x text-danger opacity-75 flex-shrink-0"></i>
           </div>
         </div>
       </div>
 
-      <div class="col-md-4">
+      <div class="col-12 col-md-4">
         <div class="card border-0 shadow-sm h-100">
-          <div class="card-body d-flex justify-content-between align-items-start">
-            <div>
+          <div class="card-body d-flex justify-content-between align-items-start gap-2">
+            <div class="min-w-0">
               <div class="fw-bold text-dark mb-1">LINE Integration Status</div>
               <div class="small mb-1">
                 Messaging API:
@@ -398,99 +409,97 @@ try {
                 </a>
               <?php endif; ?>
             </div>
-            <i class="fa-brands fa-line fa-2x text-success"></i>
+            <i class="fa-brands fa-line fa-2x text-success flex-shrink-0"></i>
           </div>
         </div>
       </div>
     </div>
 
-    <!-- แถวที่ 2: การ์ดสรุปข้อมูลหลัก 6 รายการ -->
-    <div class="row g-3 mb-4">
+    <div class="row g-2 g-md-3 mb-3 mb-md-4">
       <div class="col-6 col-md-4 col-xl-2">
         <div class="card border-0 shadow-sm h-100">
-          <div class="card-body">
-            <div class="d-flex justify-content-between align-items-center small text-muted mb-1">
-              <span>สาขา (Branches)</span>
-              <i class="fa-solid fa-store text-primary"></i>
+          <div class="card-body p-3">
+            <div class="d-flex justify-content-between align-items-center small text-muted mb-1 gap-1">
+              <span class="text-truncate">สาขา (Branches)</span>
+              <i class="fa-solid fa-store text-primary flex-shrink-0"></i>
             </div>
-            <div class="fs-3 fw-bold"><?= (int) $counts['branches'] ?></div>
+            <div class="fs-4 fw-bold"><?= (int) $counts['branches'] ?></div>
           </div>
         </div>
       </div>
 
       <div class="col-6 col-md-4 col-xl-2">
         <div class="card border-0 shadow-sm h-100">
-          <div class="card-body">
-            <div class="d-flex justify-content-between align-items-center small text-muted mb-1">
-              <span>ผู้ใช้งาน (Users)</span>
-              <i class="fa-solid fa-users text-info"></i>
+          <div class="card-body p-3">
+            <div class="d-flex justify-content-between align-items-center small text-muted mb-1 gap-1">
+              <span class="text-truncate">ผู้ใช้งาน (Users)</span>
+              <i class="fa-solid fa-users text-info flex-shrink-0"></i>
             </div>
-            <div class="fs-3 fw-bold"><?= (int) $counts['users'] ?></div>
+            <div class="fs-4 fw-bold"><?= (int) $counts['users'] ?></div>
           </div>
         </div>
       </div>
 
       <div class="col-6 col-md-4 col-xl-2">
         <div class="card border-0 shadow-sm h-100">
-          <div class="card-body">
-            <div class="d-flex justify-content-between align-items-center small text-muted mb-1">
-              <span>บทบาท (Roles)</span>
-              <i class="fa-solid fa-user-shield text-secondary"></i>
+          <div class="card-body p-3">
+            <div class="d-flex justify-content-between align-items-center small text-muted mb-1 gap-1">
+              <span class="text-truncate">บทบาท (Roles)</span>
+              <i class="fa-solid fa-user-shield text-secondary flex-shrink-0"></i>
             </div>
-            <div class="fs-3 fw-bold"><?= (int) $counts['roles'] ?></div>
+            <div class="fs-4 fw-bold"><?= (int) $counts['roles'] ?></div>
           </div>
         </div>
       </div>
 
       <div class="col-6 col-md-4 col-xl-2">
         <div class="card border-0 shadow-sm h-100">
-          <div class="card-body">
-            <div class="d-flex justify-content-between align-items-center small text-muted mb-1">
-              <span>ทรัพย์สิน/เครื่องจักร</span>
-              <i class="fa-solid fa-gear text-warning"></i>
+          <div class="card-body p-3">
+            <div class="d-flex justify-content-between align-items-center small text-muted mb-1 gap-1">
+              <span class="text-truncate">ทรัพย์สิน/เครื่อง</span>
+              <i class="fa-solid fa-gear text-warning flex-shrink-0"></i>
             </div>
-            <div class="fs-3 fw-bold"><?= (int) $counts['assets'] ?></div>
+            <div class="fs-4 fw-bold"><?= (int) $counts['assets'] ?></div>
           </div>
         </div>
       </div>
 
       <div class="col-6 col-md-4 col-xl-2">
         <div class="card border-0 shadow-sm h-100">
-          <div class="card-body">
-            <div class="d-flex justify-content-between align-items-center small text-muted mb-1">
-              <span>ยานพาหนะ (Vehicles)</span>
-              <i class="fa-solid fa-truck text-success"></i>
+          <div class="card-body p-3">
+            <div class="d-flex justify-content-between align-items-center small text-muted mb-1 gap-1">
+              <span class="text-truncate">ยานพาหนะ</span>
+              <i class="fa-solid fa-truck text-success flex-shrink-0"></i>
             </div>
-            <div class="fs-3 fw-bold"><?= (int) $counts['vehicles'] ?></div>
+            <div class="fs-4 fw-bold"><?= (int) $counts['vehicles'] ?></div>
           </div>
         </div>
       </div>
 
       <div class="col-6 col-md-4 col-xl-2">
         <div class="card border-0 shadow-sm h-100">
-          <div class="card-body">
-            <div class="d-flex justify-content-between align-items-center small text-muted mb-1">
-              <span>ใบแจ้งซ่อม (Work Orders)</span>
-              <i class="fa-solid fa-clipboard-list text-danger"></i>
+          <div class="card-body p-3">
+            <div class="d-flex justify-content-between align-items-center small text-muted mb-1 gap-1">
+              <span class="text-truncate">ใบแจ้งซ่อม</span>
+              <i class="fa-solid fa-clipboard-list text-danger flex-shrink-0"></i>
             </div>
-            <div class="fs-3 fw-bold"><?= (int) $counts['work_orders'] ?></div>
+            <div class="fs-4 fw-bold"><?= (int) $counts['work_orders'] ?></div>
           </div>
         </div>
       </div>
     </div>
 
-    <!-- แถวที่ 3: สัดส่วนงานตาม 4 สายงานช่าง -->
-    <div class="row g-3 mb-4">
+    <div class="row g-2 g-md-3 mb-3 mb-md-4">
       <?php foreach ($domains as $dKey => $dInfo): ?>
         <div class="col-6 col-lg-3">
           <div class="card border-0 shadow-sm h-100">
-            <div class="card-body d-flex justify-content-between align-items-center">
-              <div>
-                <div class="small text-muted"><?= h($dInfo['label']) ?></div>
-                <div class="fs-4 fw-bold"><?= (int) $dInfo['count'] ?> <span class="fs-6 fw-normal text-muted">งาน</span></div>
+            <div class="card-body p-3 d-flex justify-content-between align-items-center gap-2">
+              <div class="min-w-0">
+                <div class="small text-muted text-truncate"><?= h($dInfo['label']) ?></div>
+                <div class="fs-5 fs-md-4 fw-bold"><?= (int) $dInfo['count'] ?> <span class="fs-6 fw-normal text-muted">งาน</span></div>
               </div>
-              <span class="rounded-3 bg-<?= h($dInfo['color']) ?> bg-opacity-10 text-<?= h($dInfo['color']) ?> p-3">
-                <i class="fa-solid <?= h($dInfo['icon']) ?> fa-lg"></i>
+              <span class="rounded-3 bg-<?= h($dInfo['color']) ?> bg-opacity-10 text-<?= h($dInfo['color']) ?> p-2 p-md-3 flex-shrink-0">
+                <i class="fa-solid <?= h($dInfo['icon']) ?>"></i>
               </span>
             </div>
           </div>
@@ -498,97 +507,63 @@ try {
       <?php endforeach; ?>
     </div>
 
-    <!-- แถวที่ 4: ใบแจ้งซ่อมล่าสุด และ ประวัติการใช้งานล่าสุด (Audit Logs) -->
-    <div class="row g-4">
-      <div class="col-lg-5">
+    <div class="row g-3 g-md-4">
+      <div class="col-12 col-lg-5">
         <div class="card border-0 shadow-sm h-100">
-          <div class="card-header bg-white fw-bold py-3">
-            <i class="fa-solid fa-wrench me-1 text-primary"></i> ใบแจ้งซ่อมล่าสุด (Recent Work Orders)
+          <div class="card-header bg-white fw-bold py-3 d-flex justify-content-between align-items-center gap-2">
+            <span class="text-truncate"><i class="fa-solid fa-wrench me-1 text-primary"></i> ใบแจ้งซ่อมล่าสุด</span>
+            <a href="/work_orders.php" class="btn btn-sm btn-outline-primary flex-shrink-0">ดูทั้งหมด</a>
           </div>
-          <div class="table-responsive">
-            <table class="table table-hover align-middle mb-0">
-              <thead class="table-light">
-                <tr>
-                  <th>รายการ</th>
-                  <th>สายงาน</th>
-                  <th>สถานะ</th>
-                </tr>
-              </thead>
-              <tbody>
+          <div class="list-group list-group-flush">
+            <?php if (!$recentWorkOrders): ?>
+              <div class="list-group-item text-center text-muted py-4 small">ยังไม่มีรายการใบแจ้งซ่อมในขอบเขตสาขาของคุณ</div>
+            <?php else: ?>
+              <?php foreach ($recentWorkOrders as $wo): ?>
                 <?php
-// --- RECENT_WO_FIX_START ---
-if (empty($recentWorkOrders) && isset($pdo) && ($pdo instanceof PDO)) {
-    try {
-        $stRecentFixed = $pdo->query(
-"SELECT id, wo_number, title, COALESCE(service_domain::text, 'general') AS service_domain, COALESCE(status::text, 'submitted') AS status, created_at FROM work_orders WHERE deleted_at IS NULL ORDER BY created_at DESC LIMIT 6"
-);
-        if ($stRecentFixed) {
-            $recentWorkOrders = $stRecentFixed->fetchAll(PDO::FETCH_ASSOC);
-        }
-    } catch (Throwable $e) {
-    }
-}
-// --- RECENT_WO_FIX_END ---
-?>
-<?php if (!$recentWorkOrders): ?>
-                  <tr>
-                    <td colspan="3" class="text-center text-muted py-4 small">ยังไม่มีรายการใบแจ้งซ่อมในระบบ</td>
-                  </tr>
-                <?php else: ?>
-                  <?php // --- RECENT_WO_FALLBACK_START ---
-if (empty($recentWorkOrders) && isset($pdo) && ($pdo instanceof PDO)) {
-    try {
-        $stRecent = $pdo->query("SELECT id, wo_number, title, COALESCE(service_domain::text, 'general') AS service_domain, COALESCE(status::text, 'submitted') AS status, created_at FROM work_orders WHERE deleted_at IS NULL ORDER BY created_at DESC LIMIT 5");
-        if ($stRecent) { $recentWorkOrders = $stRecent->fetchAll(PDO::FETCH_ASSOC); }
-    } catch (Throwable $e) { /* keep empty */ }
-}
-// --- RECENT_WO_FALLBACK_END ---
-foreach ($recentWorkOrders as $wo): ?>
-                    <tr>
-                      <td class="small fw-semibold"><?= h((string) $wo['title']) ?></td>
-                      <td><span class="badge bg-secondary-subtle text-dark"><?= h(strtoupper((string) $wo['service_domain'])) ?></span></td>
-                      <td><span class="badge bg-primary"><?= h((string) $wo['status']) ?></span></td>
-                    </tr>
-                  <?php endforeach; ?>
-                <?php endif; ?>
-              </tbody>
-            </table>
+                  $stCode = (string) ($wo['status'] ?? 'submitted');
+                  $stText = $statusLabels[$stCode] ?? $stCode;
+                  $dmCode = strtolower((string) ($wo['service_domain'] ?? 'facility'));
+                  $dmText = $domains[$dmCode]['label'] ?? strtoupper($dmCode);
+                ?>
+                <div class="list-group-item py-3">
+                  <div class="d-flex justify-content-between align-items-start gap-2 mb-1">
+                    <div class="small fw-semibold text-break">
+                      <?php if (!empty($wo['wo_number'])): ?>
+                        <span class="font-monospace text-muted me-1"><?= h((string) $wo['wo_number']) ?></span>
+                      <?php endif; ?>
+                      <?= h((string) $wo['title']) ?>
+                    </div>
+                    <span class="badge bg-primary flex-shrink-0"><?= h($stText) ?></span>
+                  </div>
+                  <div class="small text-muted"><?= h($dmText) ?></div>
+                </div>
+              <?php endforeach; ?>
+            <?php endif; ?>
           </div>
         </div>
       </div>
 
-      <div class="col-lg-7">
+      <div class="col-12 col-lg-7">
         <div class="card border-0 shadow-sm h-100">
           <div class="card-header bg-white fw-bold py-3">
             <i class="fa-solid fa-clock-rotate-left me-1 text-secondary"></i> ประวัติการใช้งานล่าสุด (Audit Logs)
           </div>
-          <div class="table-responsive">
-            <table class="table table-hover align-middle mb-0">
-              <thead class="table-light">
-                <tr>
-                  <th>Action</th>
-                  <th>Entity</th>
-                  <th>Actor</th>
-                  <th>Timestamp</th>
-                </tr>
-              </thead>
-              <tbody>
-                <?php if (!$auditRows): ?>
-                  <tr>
-                    <td colspan="4" class="text-center text-muted py-4 small">ยังไม่มีบันทึก Audit Logs</td>
-                  </tr>
-                <?php else: ?>
-                  <?php foreach ($auditRows as $log): ?>
-                    <tr>
-                      <td class="text-danger fw-semibold small"><?= h((string) $log['action']) ?></td>
-                      <td class="small"><?= h((string) $log['entity_type']) ?></td>
-                      <td class="small"><?= h((string) $log['actor_name']) ?></td>
-                      <td class="small text-muted"><?= h((string) $log['created_at']) ?></td>
-                    </tr>
-                  <?php endforeach; ?>
-                <?php endif; ?>
-              </tbody>
-            </table>
+          <div class="list-group list-group-flush">
+            <?php if (!$auditRows): ?>
+              <div class="list-group-item text-center text-muted py-4 small">ยังไม่มีบันทึก Audit Logs</div>
+            <?php else: ?>
+              <?php foreach ($auditRows as $log): ?>
+                <div class="list-group-item py-2 px-3">
+                  <div class="d-flex flex-wrap justify-content-between align-items-center gap-1">
+                    <span class="text-danger fw-semibold small text-break"><?= h((string) $log['action']) ?></span>
+                    <span class="small text-muted"><?= h((string) $log['created_at']) ?></span>
+                  </div>
+                  <div class="small text-muted">
+                    Entity: <strong><?= h((string) $log['entity_type']) ?></strong> · Actor: <?= h((string) $log['actor_name']) ?>
+                  </div>
+                </div>
+              <?php endforeach; ?>
+            <?php endif; ?>
           </div>
         </div>
       </div>

@@ -109,19 +109,21 @@ function notify_work_order_to_line_groups(
     string $textMessage
 ): array {
     $domain = strtolower(trim($serviceDomain)) ?: 'facility';
+    $hasBranch = ($branchId !== null && trim($branchId) !== '');
 
     $sql = 'SELECT DISTINCT line_target_id, channel_name
             FROM line_channels
             WHERE organization_id = :org_id
               AND is_active = TRUE
               AND service_domain IN (:dom, \'all\')
-              AND (branch_id IS NULL OR branch_id = :branch_id)';
+              AND (branch_id IS NULL OR (:has_branch = TRUE AND branch_id = :branch_id))';
 
     $stmt = db()->prepare($sql);
     $stmt->execute([
-        'org_id'    => $orgId,
-        'dom'       => $domain,
-        'branch_id' => ($branchId !== null && $branchId !== '') ? $branchId : null,
+        'org_id'     => $orgId,
+        'dom'        => $domain,
+        'has_branch' => $hasBranch ? 1 : 0,
+        'branch_id'  => $hasBranch ? $branchId : null,
     ]);
     $targets = $stmt->fetchAll();
 
@@ -141,4 +143,133 @@ function notify_work_order_to_line_groups(
     }
 
     return $results;
+}
+
+/**
+ * แจ้งเตือนกลับไปยังผู้แจ้งซ่อม (Requester) ผ่าน LINE User ID
+ */
+function notify_requester_line(
+    string $orgId,
+    ?string $requesterLineUserId,
+    string $textMessage
+): array {
+    $lineUserId = trim((string) $requesterLineUserId);
+    if ($lineUserId === '') {
+        return ['ok' => false, 'skipped' => true, 'http' => 0, 'error' => 'ผู้แจ้งยังไม่ได้ผูกบัญชี LINE'];
+    }
+
+    return line_push_message($orgId, $lineUserId, [
+        ['type' => 'text', 'text' => $textMessage],
+    ]);
+}
+
+/**
+ * ค้นหา LINE User ID ของผู้ใช้งานจาก user_id แล้วส่งข้อความแจ้งเตือนกลับ
+ */
+function notify_user_by_id_line(
+    string $orgId,
+    ?string $userId,
+    string $textMessage
+): array {
+    $uid = trim((string) $userId);
+    if ($uid === '') {
+        return ['ok' => false, 'skipped' => true, 'http' => 0, 'error' => 'ไม่ระบุรหัสผู้ใช้งาน'];
+    }
+
+    $stmt = db()->prepare(
+        'SELECT line_user_id FROM users WHERE id = :id AND organization_id = :org AND deleted_at IS NULL LIMIT 1'
+    );
+    $stmt->execute(['id' => $uid, 'org' => $orgId]);
+    $lineUserId = (string) ($stmt->fetchColumn() ?: '');
+
+    return notify_requester_line($orgId, $lineUserId, $textMessage);
+}
+
+/**
+ * สร้างข้อความแจ้งผู้แจ้งซ่อมเมื่อเปิดใบงานใหม่สำเร็จ
+ */
+function build_requester_wo_created_message(array $woData): string
+{
+    $woNo     = (string) ($woData['wo_number'] ?? '-');
+    $title    = (string) ($woData['title'] ?? '-');
+    $branch   = (string) ($woData['branch_name'] ?? '-');
+    $domain   = (string) ($woData['service_domain'] ?? '-');
+    $priority = (string) ($woData['priority'] ?? 'normal');
+    $asset    = trim((string) ($woData['asset_label'] ?? ''));
+    $url      = trim((string) ($woData['detail_url'] ?? ''));
+
+    $lines = [
+        "✅ รับเรื่องแจ้งซ่อมเรียบร้อยแล้ว",
+        "เลขที่ใบงาน: {$woNo}",
+        "หัวข้อ: {$title}",
+        "สาขา/สายงาน: {$branch} ({$domain})",
+        "ความเร่งด่วน: {$priority}",
+    ];
+    if ($asset !== '') {
+        $lines[] = "เครื่อง/ทรัพย์สิน: {$asset}";
+    }
+    $lines[] = "สถานะปัจจุบัน: รอดำเนินการ (Submitted)";
+    if ($url !== '') {
+        $lines[] = "ติดตามรายละเอียด: {$url}";
+    }
+    return implode("
+", $lines);
+}
+
+/**
+ * สร้างข้อความแจ้งผู้แจ้งซ่อมเมื่อสถานะใบงานเปลี่ยนแปลง
+ */
+function build_requester_wo_status_message(array $woData): string
+{
+    $woNo       = (string) ($woData['wo_number'] ?? '-');
+    $title      = (string) ($woData['title'] ?? '-');
+    $statusText = (string) ($woData['status_label'] ?? ($woData['status'] ?? '-'));
+    $actorName  = trim((string) ($woData['actor_name'] ?? ''));
+    $note       = trim((string) ($woData['note'] ?? ''));
+    $url        = trim((string) ($woData['detail_url'] ?? ''));
+
+    $lines = [
+        "🔔 อัปเดตสถานะใบแจ้งซ่อม",
+        "เลขที่ใบงาน: {$woNo}",
+        "หัวข้อ: {$title}",
+        "สถานะล่าสุด: {$statusText}",
+    ];
+    if ($actorName !== '') {
+        $lines[] = "ผู้ดำเนินการ: {$actorName}";
+    }
+    if ($note !== '') {
+        $lines[] = "หมายเหตุ: {$note}";
+    }
+    if ($url !== '') {
+        $lines[] = "ดูรายละเอียด: {$url}";
+    }
+    return implode("
+", $lines);
+}
+
+/**
+ * แจ้งเตือนแอดมินเมื่อมีผู้ใช้งานใหม่ลงทะเบียนผ่าน LINE
+ */
+function notify_admins_new_line_registration(
+    string $orgId,
+    ?string $branchId,
+    string $fullName,
+    string $empCode,
+    string $branchName,
+    string $loginUrl = ''
+): array {
+    $msgLines = [
+        "👤 มีผู้ใช้งานลงทะเบียนผ่าน LINE ใหม่",
+        "ชื่อ-นามสกุล: {$fullName}",
+        "รหัสพนักงาน: {$empCode}",
+        "สาขา: {$branchName}",
+        "สิทธิ์เริ่มต้น: ผู้แจ้งซ่อม (Requester)",
+    ];
+    if ($loginUrl !== '') {
+        $msgLines[] = "ตรวจสอบผู้ใช้งาน: {$loginUrl}";
+    }
+    $text = implode("
+", $msgLines);
+
+    return notify_work_order_to_line_groups($orgId, $branchId, 'all', $text);
 }

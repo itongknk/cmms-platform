@@ -12,8 +12,20 @@ if (!can('org.manage') && !can('identity.manage')) {
 }
 
 $user = current_user();
-$orgId = (string) $user['organization_id'];
+$orgId = (string) ($user['organization_id'] ?? '');
+
 $flash = null;
+if (!empty($_SESSION['org_users_flash']) && is_array($_SESSION['org_users_flash'])) {
+    $flash = $_SESSION['org_users_flash'];
+    unset($_SESSION['org_users_flash']);
+}
+
+function redirect_org_users(string $type, string $msg): never
+{
+    $_SESSION['org_users_flash'] = ['type' => $type, 'msg' => $msg];
+    header('Location: /org_users.php', true, 303);
+    exit;
+}
 
 $roleFriendlyLabels = [
     'system_admin'       => 'ผู้ดูแลระบบ (ทำได้ทุกอย่าง)',
@@ -26,6 +38,22 @@ $roleFriendlyLabels = [
     'requester'          => 'พนักงานทั่วไป (แจ้งซ่อมและติดตามงาน)',
     'executive_auditor'  => 'ผู้บริหาร (ดูรายงานสรุปและ KPI)',
 ];
+
+$pdo = db();
+
+$branchesStmt = $pdo->prepare(
+    'SELECT id, code, name, address, is_active
+     FROM branches
+     WHERE organization_id = :org_id AND deleted_at IS NULL
+     ORDER BY code ASC'
+);
+$branchesStmt->execute(['org_id' => $orgId]);
+$branchList = $branchesStmt->fetchAll();
+
+$validBranchIds = [];
+foreach ($branchList as $br) {
+    $validBranchIds[(string) $br['id']] = true;
+}
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     verify_csrf();
@@ -44,15 +72,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 throw new InvalidArgumentException('กรุณากรอกรหัสสาขาและชื่อสาขา');
             }
 
-            $stmt = db()->prepare(
-                'INSERT INTO branches (organization_id, code, name, address, timezone, is_active)
-                 VALUES (:org_id, :code, :name, :address, \'Asia/Bangkok\', TRUE)
-                 RETURNING id'
+            $stmt = $pdo->prepare(
+                "INSERT INTO branches (organization_id, code, name, address, timezone, is_active)
+                 VALUES (:org_id, :code, :name, :address, 'Asia/Bangkok', TRUE)
+                 RETURNING id"
             );
             $stmt->execute([
-                'org_id' => $orgId,
-                'code' => $code,
-                'name' => $name,
+                'org_id'  => $orgId,
+                'code'    => $code,
+                'name'    => $name,
                 'address' => $address !== '' ? $address : null,
             ]);
             $newBranchId = (string) $stmt->fetchColumn();
@@ -62,7 +90,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 'name' => $name,
             ]);
 
-            $flash = ['type' => 'success', 'msg' => "เพิ่มสาขา {$code} - {$name} เรียบร้อยแล้ว"];
+            redirect_org_users('success', "เพิ่มสาขา {$code} - {$name} เรียบร้อยแล้ว");
         } elseif ($action === 'create_user') {
             if (!can('identity.manage')) {
                 throw new RuntimeException('ไม่มีสิทธิ์สร้างผู้ใช้งาน');
@@ -87,11 +115,19 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             if (!preg_match('/^[a-z0-9._-]{3,50}$/', $username)) {
                 throw new InvalidArgumentException('Username ใช้ได้เฉพาะ a-z, 0-9, ., _, - ความยาว 3-50 ตัวอักษร');
             }
-            if ($scopeMode === 'branch' && $branchId === '') {
-                throw new InvalidArgumentException('กรุณาเลือกสาขาสำหรับผู้ใช้งานประจำสาขา');
+            if ($scopeMode === 'branch' && ($branchId === '' || !isset($validBranchIds[$branchId]))) {
+                throw new InvalidArgumentException('กรุณาเลือกสาขาที่ถูกต้องสำหรับผู้ใช้งานประจำสาขา');
+            }
+            if ($branchId !== '' && !isset($validBranchIds[$branchId])) {
+                throw new InvalidArgumentException('สาขาที่เลือกไม่อยู่ในองค์กรนี้');
             }
 
-            $pdo = db();
+            $roleCheck = $pdo->prepare('SELECT id FROM roles WHERE id = :rid AND organization_id = :org_id LIMIT 1');
+            $roleCheck->execute(['rid' => $roleId, 'org_id' => $orgId]);
+            if (!$roleCheck->fetchColumn()) {
+                throw new InvalidArgumentException('บทบาทที่เลือกไม่ถูกต้อง');
+            }
+
             $pdo->beginTransaction();
 
             $empStmt = $pdo->prepare(
@@ -100,25 +136,25 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                  RETURNING id'
             );
             $empStmt->execute([
-                'org_id' => $orgId,
+                'org_id'    => $orgId,
                 'branch_id' => $branchId !== '' ? $branchId : null,
-                'code' => $empCode,
+                'code'      => $empCode,
                 'full_name' => $fullName,
             ]);
             $empId = (string) $empStmt->fetchColumn();
 
             $hash = password_hash($password, PASSWORD_BCRYPT);
             $userStmt = $pdo->prepare(
-                'INSERT INTO users (organization_id, employee_id, username, password_hash, line_user_id, status)
-                 VALUES (:org_id, :emp_id, :username, :hash, :luid, \'active\')
-                 RETURNING id'
+                "INSERT INTO users (organization_id, employee_id, username, password_hash, line_user_id, status)
+                 VALUES (:org_id, :emp_id, :username, :hash, :luid, 'active')
+                 RETURNING id"
             );
             $userStmt->execute([
-                'org_id' => $orgId,
-                'emp_id' => $empId,
+                'org_id'   => $orgId,
+                'emp_id'   => $empId,
                 'username' => $username,
-                'hash' => $hash,
-                'luid' => $lineUserId !== '' ? $lineUserId : null,
+                'hash'     => $hash,
+                'luid'     => $lineUserId !== '' ? $lineUserId : null,
             ]);
             $newUserId = (string) $userStmt->fetchColumn();
 
@@ -126,39 +162,39 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 'INSERT INTO user_roles (user_id, role_id, assigned_by)
                  VALUES (:uid, :rid, :by_id)'
             )->execute([
-                'uid' => $newUserId,
-                'rid' => $roleId,
+                'uid'   => $newUserId,
+                'rid'   => $roleId,
                 'by_id' => $user['id'],
             ]);
 
             if ($scopeMode === 'all') {
                 $pdo->prepare(
-                    'INSERT INTO user_branch_scopes (user_id, organization_id, scope_type)
-                     VALUES (:uid, :org_id, \'all\')'
+                    "INSERT INTO user_branch_scopes (user_id, organization_id, scope_type)
+                     VALUES (:uid, :org_id, 'all')"
                 )->execute([
-                    'uid' => $newUserId,
+                    'uid'    => $newUserId,
                     'org_id' => $orgId,
                 ]);
             } else {
                 $pdo->prepare(
-                    'INSERT INTO user_branch_scopes (user_id, organization_id, branch_id, scope_type)
-                     VALUES (:uid, :org_id, :bid, \'branch\')'
+                    "INSERT INTO user_branch_scopes (user_id, organization_id, branch_id, scope_type)
+                     VALUES (:uid, :org_id, :bid, 'branch')"
                 )->execute([
-                    'uid' => $newUserId,
+                    'uid'    => $newUserId,
                     'org_id' => $orgId,
-                    'bid' => $branchId,
+                    'bid'    => $branchId,
                 ]);
             }
 
             $pdo->commit();
 
             write_audit($orgId, $branchId !== '' ? $branchId : null, (string) $user['id'], 'user.created', 'users', $newUserId, [], [
-                'username' => $username,
-                'full_name' => $fullName,
+                'username'   => $username,
+                'full_name'  => $fullName,
                 'scope_mode' => $scopeMode,
             ]);
 
-            $flash = ['type' => 'success', 'msg' => "เพิ่มผู้ใช้งาน {$fullName} ({$username}) เรียบร้อยแล้ว"];
+            redirect_org_users('success', "เพิ่มผู้ใช้งาน {$fullName} ({$username}) เรียบร้อยแล้ว");
         } elseif ($action === 'update_user') {
             if (!can('identity.manage')) {
                 throw new RuntimeException('ไม่มีสิทธิ์แก้ไขข้อมูลผู้ใช้งาน');
@@ -183,11 +219,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             if ($newPassword !== '' && strlen($newPassword) < 6) {
                 throw new InvalidArgumentException('รหัสผ่านใหม่ต้องมีอย่างน้อย 6 ตัวอักษร');
             }
-            if ($scopeMode === 'branch' && $branchId === '') {
-                throw new InvalidArgumentException('กรุณาเลือกสาขาสำหรับผู้ใช้งานประจำสาขา');
+            if ($scopeMode === 'branch' && ($branchId === '' || !isset($validBranchIds[$branchId]))) {
+                throw new InvalidArgumentException('กรุณาเลือกสาขาที่ถูกต้องสำหรับผู้ใช้งานประจำสาขา');
+            }
+            if ($branchId !== '' && !isset($validBranchIds[$branchId])) {
+                throw new InvalidArgumentException('สาขาที่เลือกไม่อยู่ในองค์กรนี้');
             }
 
-            $pdo = db();
             $curStmt = $pdo->prepare(
                 'SELECT id, employee_id, username FROM users WHERE id = :id AND organization_id = :org_id AND deleted_at IS NULL LIMIT 1'
             );
@@ -216,17 +254,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $empBranchId = $scopeMode === 'branch' ? $branchId : ($branchId !== '' ? $branchId : null);
             if (!empty($existing['employee_id'])) {
                 $pdo->prepare(
-                    'UPDATE employees
+                    "UPDATE employees
                      SET full_name = :full_name,
-                         employee_code = COALESCE(NULLIF(:code, \'\'), employee_code),
+                         employee_code = COALESCE(NULLIF(:code, ''), employee_code),
                          branch_id = :branch_id,
                          updated_at = NOW()
-                     WHERE id = :emp_id'
+                     WHERE id = :emp_id"
                 )->execute([
                     'full_name' => $fullName,
-                    'code' => $empCode,
+                    'code'      => $empCode,
                     'branch_id' => $empBranchId,
-                    'emp_id' => $existing['employee_id'],
+                    'emp_id'    => $existing['employee_id'],
                 ]);
             } else {
                 $genCode = $empCode !== '' ? $empCode : ('EMP-' . strtoupper(bin2hex(random_bytes(2))));
@@ -236,9 +274,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                      RETURNING id'
                 );
                 $insEmp->execute([
-                    'org_id' => $orgId,
+                    'org_id'    => $orgId,
                     'branch_id' => $empBranchId,
-                    'code' => $genCode,
+                    'code'      => $genCode,
                     'full_name' => $fullName,
                 ]);
                 $newEmpId = (string) $insEmp->fetchColumn();
@@ -256,9 +294,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                      WHERE id = :uid'
                 )->execute([
                     'username' => $username,
-                    'hash' => password_hash($newPassword, PASSWORD_BCRYPT),
-                    'luid' => $lineUserId !== '' ? $lineUserId : null,
-                    'uid' => $targetUserId,
+                    'hash'     => password_hash($newPassword, PASSWORD_BCRYPT),
+                    'luid'     => $lineUserId !== '' ? $lineUserId : null,
+                    'uid'      => $targetUserId,
                 ]);
             } else {
                 $pdo->prepare(
@@ -269,44 +307,41 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                      WHERE id = :uid'
                 )->execute([
                     'username' => $username,
-                    'luid' => $lineUserId !== '' ? $lineUserId : null,
-                    'uid' => $targetUserId,
+                    'luid'     => $lineUserId !== '' ? $lineUserId : null,
+                    'uid'      => $targetUserId,
                 ]);
             }
 
-            // อัปเดตหน้าที่งาน (Role)
             $pdo->prepare('DELETE FROM user_roles WHERE user_id = :uid')->execute(['uid' => $targetUserId]);
             $pdo->prepare('INSERT INTO user_roles (user_id, role_id, assigned_by) VALUES (:uid, :rid, :by_id)')
                 ->execute([
-                    'uid' => $targetUserId,
-                    'rid' => $roleId,
+                    'uid'   => $targetUserId,
+                    'rid'   => $roleId,
                     'by_id' => $user['id'],
                 ]);
 
-            // อัปเดตขอบเขตสาขา (Branch Scope)
             $pdo->prepare('DELETE FROM user_branch_scopes WHERE user_id = :uid')->execute(['uid' => $targetUserId]);
             if ($scopeMode === 'all') {
                 $pdo->prepare(
-                    'INSERT INTO user_branch_scopes (user_id, organization_id, scope_type)
-                     VALUES (:uid, :org_id, \'all\')'
+                    "INSERT INTO user_branch_scopes (user_id, organization_id, scope_type)
+                     VALUES (:uid, :org_id, 'all')"
                 )->execute([
-                    'uid' => $targetUserId,
+                    'uid'    => $targetUserId,
                     'org_id' => $orgId,
                 ]);
             } else {
                 $pdo->prepare(
-                    'INSERT INTO user_branch_scopes (user_id, organization_id, branch_id, scope_type)
-                     VALUES (:uid, :org_id, :bid, \'branch\')'
+                    "INSERT INTO user_branch_scopes (user_id, organization_id, branch_id, scope_type)
+                     VALUES (:uid, :org_id, :bid, 'branch')"
                 )->execute([
-                    'uid' => $targetUserId,
+                    'uid'    => $targetUserId,
                     'org_id' => $orgId,
-                    'bid' => $branchId,
+                    'bid'    => $branchId,
                 ]);
             }
 
             $pdo->commit();
 
-            // หากแก้ไขบัญชีของตัวเอง ให้รีเฟรชชื่อและสิทธิ์ใน Session ทันที
             if ($targetUserId === (string) $user['id']) {
                 $_SESSION['cmms_user']['username'] = $username;
                 $_SESSION['cmms_user']['full_name'] = $fullName;
@@ -317,13 +352,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             }
 
             write_audit($orgId, $scopeMode === 'branch' ? $branchId : null, (string) $user['id'], 'user.updated', 'users', $targetUserId, [], [
-                'username' => $username,
-                'full_name' => $fullName,
-                'scope_mode' => $scopeMode,
+                'username'         => $username,
+                'full_name'        => $fullName,
+                'scope_mode'       => $scopeMode,
                 'password_changed' => $newPassword !== '',
             ]);
 
-            $flash = ['type' => 'success', 'msg' => "บันทึกการแก้ไขข้อมูลของ {$fullName} ({$username}) เรียบร้อยแล้ว"];
+            redirect_org_users('success', "บันทึกการแก้ไขข้อมูลของ {$fullName} ({$username}) เรียบร้อยแล้ว");
         } elseif ($action === 'toggle_user_status') {
             if (!can('identity.manage')) {
                 throw new RuntimeException('ไม่มีสิทธิ์เปลี่ยนสถานะผู้ใช้งาน');
@@ -333,7 +368,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 throw new InvalidArgumentException('ไม่สามารถระงับบัญชีของตัวเองได้');
             }
 
-            $curStmt = db()->prepare('SELECT username, status FROM users WHERE id = :id AND organization_id = :org_id');
+            $curStmt = $pdo->prepare('SELECT username, status FROM users WHERE id = :id AND organization_id = :org_id AND deleted_at IS NULL');
             $curStmt->execute(['id' => $targetUserId, 'org_id' => $orgId]);
             $target = $curStmt->fetch();
             if (!$target) {
@@ -341,36 +376,27 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             }
 
             $nextStatus = $target['status'] === 'active' ? 'suspended' : 'active';
-            db()->prepare('UPDATE users SET status = :st, updated_at = NOW() WHERE id = :id')
+            $pdo->prepare('UPDATE users SET status = :st, updated_at = NOW() WHERE id = :id')
                 ->execute(['st' => $nextStatus, 'id' => $targetUserId]);
 
             write_audit($orgId, null, (string) $user['id'], 'user.status_toggled', 'users', $targetUserId, [
                 'status' => $target['status'],
             ], [
-                'status' => $nextStatus,
+                'status'   => $nextStatus,
                 'username' => $target['username'],
             ]);
 
-            $flash = ['type' => 'success', 'msg' => "อัปเดตสถานะของ {$target['username']} เป็น {$nextStatus} แล้ว"];
+            redirect_org_users('success', "อัปเดตสถานะของ {$target['username']} เป็น {$nextStatus} แล้ว");
         }
     } catch (Throwable $e) {
-        if (db()->inTransaction()) {
-            db()->rollBack();
+        if ($pdo->inTransaction()) {
+            $pdo->rollBack();
         }
-        $flash = ['type' => 'danger', 'msg' => $e->getMessage()];
+        redirect_org_users('danger', $e->getMessage());
     }
 }
 
-$branches = db()->prepare(
-    'SELECT id, code, name, address, is_active
-     FROM branches
-     WHERE organization_id = :org_id AND deleted_at IS NULL
-     ORDER BY code ASC'
-);
-$branches->execute(['org_id' => $orgId]);
-$branchList = $branches->fetchAll();
-
-$roles = db()->prepare(
+$roles = $pdo->prepare(
     'SELECT id, code, name
      FROM roles
      WHERE organization_id = :org_id
@@ -379,30 +405,30 @@ $roles = db()->prepare(
 $roles->execute(['org_id' => $orgId]);
 $roleList = $roles->fetchAll();
 
-$usersStmt = db()->prepare(
-    'SELECT u.id, u.username, u.status, u.line_user_id,
+$usersStmt = $pdo->prepare(
+    "SELECT u.id, u.username, u.status, u.line_user_id,
             e.employee_code, e.full_name, e.branch_id AS emp_branch_id,
             (SELECT ur2.role_id::text FROM user_roles ur2 WHERE ur2.user_id = u.id LIMIT 1) AS primary_role_id,
             CASE
                 WHEN EXISTS (
                     SELECT 1 FROM user_branch_scopes s2
-                    WHERE s2.user_id = u.id AND s2.scope_type = \'all\'
-                ) THEN \'all\'
-                ELSE \'branch\'
+                    WHERE s2.user_id = u.id AND s2.scope_type = 'all'
+                ) THEN 'all'
+                ELSE 'branch'
             END AS scope_mode,
             COALESCE(
-                (SELECT s3.branch_id::text FROM user_branch_scopes s3 WHERE s3.user_id = u.id AND s3.scope_type = \'branch\' LIMIT 1),
+                (SELECT s3.branch_id::text FROM user_branch_scopes s3 WHERE s3.user_id = u.id AND s3.scope_type = 'branch' LIMIT 1),
                 e.branch_id::text,
-                \'\'
+                ''
             ) AS primary_branch_id,
-            COALESCE(STRING_AGG(DISTINCT r.code, \', \'), \'\') AS role_codes_str,
-            COALESCE(STRING_AGG(DISTINCT r.name, \', \'), \'-\') AS roles_label,
+            COALESCE(STRING_AGG(DISTINCT r.code, ', '), '') AS role_codes_str,
+            COALESCE(STRING_AGG(DISTINCT r.name, ', '), '-') AS roles_label,
             CASE
                 WHEN EXISTS (
                     SELECT 1 FROM user_branch_scopes s
-                    WHERE s.user_id = u.id AND s.scope_type = \'all\'
-                ) THEN \'ทุกสาขา (ส่วนกลาง)\'
-                ELSE COALESCE(STRING_AGG(DISTINCT b.code || \' - \' || b.name, \', \'), \'ยังไม่ระบุสาขา\')
+                    WHERE s.user_id = u.id AND s.scope_type = 'all'
+                ) THEN 'ทุกสาขา (ส่วนกลาง)'
+                ELSE COALESCE(STRING_AGG(DISTINCT b.code || ' - ' || b.name, ', '), 'ยังไม่ระบุสาขา')
             END AS scope_label
      FROM users u
      LEFT JOIN employees e ON e.id = u.employee_id
@@ -412,7 +438,7 @@ $usersStmt = db()->prepare(
      LEFT JOIN branches b ON b.id = s.branch_id
      WHERE u.organization_id = :org_id AND u.deleted_at IS NULL
      GROUP BY u.id, u.username, u.status, u.line_user_id, e.employee_code, e.full_name, e.branch_id
-     ORDER BY u.created_at DESC'
+     ORDER BY u.created_at DESC"
 );
 $usersStmt->execute(['org_id' => $orgId]);
 $userList = $usersStmt->fetchAll();
@@ -425,11 +451,15 @@ $userList = $usersStmt->fetchAll();
   <title>จัดการสาขาและผู้ใช้งาน | Enterprise CMMS</title>
   <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
   <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.2/css/all.min.css" rel="stylesheet">
+  <style>
+    body { overflow-x: hidden; }
+    .card, .card-body { min-width: 0; }
+  </style>
 </head>
 <body class="bg-light">
   <?php require __DIR__ . '/includes/nav.php'; ?>
 
-  <main class="container-fluid px-4 pb-5">
+  <main class="container-fluid px-3 px-md-4 pb-5">
     <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
       <div>
         <h4 class="fw-bold mb-0"><i class="fa-solid fa-building-user me-2 text-primary"></i>จัดการสาขาและผู้ใช้งาน</h4>
@@ -438,15 +468,15 @@ $userList = $usersStmt->fetchAll();
     </div>
 
     <?php if ($flash): ?>
-      <div class="alert alert-<?= h($flash['type']) ?> alert-dismissible fade show" role="alert">
-        <?= h($flash['msg']) ?>
+      <div class="alert alert-<?= h((string) $flash['type']) ?> alert-dismissible fade show" role="alert">
+        <div class="text-break"><?= h((string) $flash['msg']) ?></div>
         <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
       </div>
     <?php endif; ?>
 
-    <div class="row g-4 mb-4">
+    <div class="row g-3 g-md-4 mb-4">
       <?php if (can('org.manage')): ?>
-        <div class="col-lg-4">
+        <div class="col-12 col-lg-4">
           <div class="card border-0 shadow-sm h-100">
             <div class="card-header bg-white fw-bold py-3">
               <i class="fa-solid fa-store me-1 text-success"></i> 1. เพิ่มสาขาใหม่
@@ -477,7 +507,7 @@ $userList = $usersStmt->fetchAll();
       <?php endif; ?>
 
       <?php if (can('identity.manage')): ?>
-        <div class="col-lg-8">
+        <div class="col-12 col-lg-8">
           <div class="card border-0 shadow-sm h-100">
             <div class="card-header bg-white fw-bold py-3">
               <i class="fa-solid fa-user-plus me-1 text-primary"></i> 2. เพิ่มผู้ใช้งาน (กำหนดหน้าที่และสาขาในขั้นตอนเดียว)
@@ -487,38 +517,38 @@ $userList = $usersStmt->fetchAll();
                 <input type="hidden" name="csrf_token" value="<?= h(csrf_token()) ?>">
                 <input type="hidden" name="action" value="create_user">
 
-                <div class="col-md-6">
+                <div class="col-12 col-md-6">
                   <label class="form-label fw-semibold">ชื่อ-นามสกุล *</label>
                   <input type="text" name="full_name" class="form-control" placeholder="เช่น นายสมชาย ใจดี" required>
                 </div>
 
-                <div class="col-md-6">
+                <div class="col-12 col-md-6">
                   <label class="form-label fw-semibold">หน้าที่ในระบบ (Role) *</label>
                   <select name="role_id" class="form-select" required>
                     <option value="">-- เลือกหน้าที่งาน --</option>
                     <?php foreach ($roleList as $r): ?>
                       <?php $label = $roleFriendlyLabels[$r['code']] ?? ($r['name'] . ' (' . $r['code'] . ')'); ?>
-                      <option value="<?= h($r['id']) ?>"><?= h($label) ?></option>
+                      <option value="<?= h((string) $r['id']) ?>"><?= h($label) ?></option>
                     <?php endforeach; ?>
                   </select>
                 </div>
 
-                <div class="col-md-4">
+                <div class="col-12 col-md-4">
                   <label class="form-label fw-semibold">Username เข้าเว็บ *</label>
                   <input type="text" name="username" class="form-control" placeholder="somchai" autocomplete="new-username" required>
                 </div>
 
-                <div class="col-md-4">
+                <div class="col-12 col-md-4">
                   <label class="form-label fw-semibold">รหัสผ่าน (อย่างน้อย 6 ตัว) *</label>
                   <input type="password" name="password" class="form-control" minlength="6" autocomplete="new-password" required>
                 </div>
 
-                <div class="col-md-4">
+                <div class="col-12 col-md-4">
                   <label class="form-label fw-semibold">รหัสพนักงาน (สร้างอัตโนมัติได้)</label>
                   <input type="text" name="employee_code" class="form-control" placeholder="เว้นว่าง = สุ่มอัตโนมัติ">
                 </div>
 
-                <div class="col-md-5">
+                <div class="col-12 col-md-5">
                   <label class="form-label fw-semibold">ขอบเขตสาขาที่ดูแล *</label>
                   <select name="scope_mode" id="scopeMode" class="form-select" onchange="toggleBranchSelect()">
                     <option value="branch">ประจำสาขาเดียว (เห็นเฉพาะสาขานั้น)</option>
@@ -526,23 +556,23 @@ $userList = $usersStmt->fetchAll();
                   </select>
                 </div>
 
-                <div class="col-md-4" id="branchSelectWrap">
+                <div class="col-12 col-md-4" id="branchSelectWrap">
                   <label class="form-label fw-semibold">เลือกสาขา *</label>
                   <select name="branch_id" class="form-select">
                     <option value="">-- เลือกสาขา --</option>
                     <?php foreach ($branchList as $b): ?>
-                      <option value="<?= h($b['id']) ?>"><?= h($b['code']) ?> - <?= h($b['name']) ?></option>
+                      <option value="<?= h((string) $b['id']) ?>"><?= h((string) $b['code']) ?> - <?= h((string) $b['name']) ?></option>
                     <?php endforeach; ?>
                   </select>
                 </div>
 
-                <div class="col-md-3">
+                <div class="col-12 col-md-3">
                   <label class="form-label fw-semibold">LINE User ID (ถ้ามี)</label>
                   <input type="text" name="line_user_id" class="form-control" placeholder="Uxxxxxxxx...">
                 </div>
 
                 <div class="col-12">
-                  <button type="submit" class="btn btn-primary">
+                  <button type="submit" class="btn btn-primary w-100 w-md-auto">
                     <i class="fa-solid fa-user-check me-1"></i> สร้างผู้ใช้งาน
                   </button>
                 </div>
@@ -553,32 +583,106 @@ $userList = $usersStmt->fetchAll();
       <?php endif; ?>
     </div>
 
-    <div class="row g-4">
-      <div class="col-lg-4">
+    <div class="row g-3 g-md-4">
+      <div class="col-12 col-lg-4">
         <div class="card border-0 shadow-sm">
           <div class="card-header bg-white fw-bold py-3">สาขาทั้งหมด (<?= count($branchList) ?>)</div>
           <div class="list-group list-group-flush">
-            <?php foreach ($branchList as $b): ?>
-              <div class="list-group-item d-flex justify-content-between align-items-center">
-                <div>
-                  <div class="fw-bold"><?= h($b['code']) ?> · <?= h($b['name']) ?></div>
-                  <?php if (!empty($b['address'])): ?>
-                    <div class="small text-muted"><?= h($b['address']) ?></div>
-                  <?php endif; ?>
+            <?php if (!$branchList): ?>
+              <div class="list-group-item text-muted small py-3">ยังไม่มีสาขาในระบบ</div>
+            <?php else: ?>
+              <?php foreach ($branchList as $b): ?>
+                <div class="list-group-item d-flex justify-content-between align-items-center gap-2">
+                  <div class="min-w-0">
+                    <div class="fw-bold text-break"><?= h((string) $b['code']) ?> · <?= h((string) $b['name']) ?></div>
+                    <?php if (!empty($b['address'])): ?>
+                      <div class="small text-muted text-break"><?= h((string) $b['address']) ?></div>
+                    <?php endif; ?>
+                  </div>
+                  <span class="badge bg-<?= !empty($b['is_active']) ? 'success' : 'secondary' ?> flex-shrink-0">
+                    <?= !empty($b['is_active']) ? 'ใช้งาน' : 'ปิด' ?>
+                  </span>
                 </div>
-                <span class="badge bg-<?= $b['is_active'] ? 'success' : 'secondary' ?>">
-                  <?= $b['is_active'] ? 'ใช้งาน' : 'ปิด' ?>
-                </span>
-              </div>
-            <?php endforeach; ?>
+              <?php endforeach; ?>
+            <?php endif; ?>
           </div>
         </div>
       </div>
 
-      <div class="col-lg-8">
+      <div class="col-12 col-lg-8">
         <div class="card border-0 shadow-sm">
           <div class="card-header bg-white fw-bold py-3">ผู้ใช้งานทั้งหมด (<?= count($userList) ?>)</div>
-          <div class="table-responsive">
+
+          <!-- มุมมองมือถือ (การ์ดเรียงแนวตั้ง) -->
+          <div class="d-md-none list-group list-group-flush">
+            <?php foreach ($userList as $uRow): ?>
+              <?php
+              $firstRoleCode = trim(explode(',', (string) $uRow['role_codes_str'])[0] ?? '');
+              $friendlyRole = $roleFriendlyLabels[$firstRoleCode] ?? $uRow['roles_label'];
+              ?>
+              <div class="list-group-item p-3">
+                <div class="d-flex justify-content-between align-items-start gap-2 mb-1">
+                  <div class="min-w-0">
+                    <div class="fw-bold text-break"><?= h((string) ($uRow['full_name'] ?: '-')) ?></div>
+                    <div class="small text-muted">
+                      <code><?= h((string) $uRow['username']) ?></code>
+                      <?php if (!empty($uRow['employee_code'])): ?>
+                        · <?= h((string) $uRow['employee_code']) ?>
+                      <?php endif; ?>
+                    </div>
+                  </div>
+                  <span class="badge bg-<?= $uRow['status'] === 'active' ? 'success' : 'secondary' ?> flex-shrink-0">
+                    <?= $uRow['status'] === 'active' ? 'ใช้งานอยู่' : 'ระงับ' ?>
+                  </span>
+                </div>
+                <div class="small text-break mb-1"><strong>หน้าที่:</strong> <?= h((string) $friendlyRole) ?></div>
+                <div class="small text-break mb-2"><strong>สาขา:</strong> <?= h((string) $uRow['scope_label']) ?></div>
+                <div class="d-flex flex-wrap align-items-center justify-content-between gap-2">
+                  <div>
+                    <?php if (!empty($uRow['line_user_id'])): ?>
+                      <span class="badge bg-success-subtle text-success border border-success-subtle">ผูก LINE แล้ว</span>
+                    <?php else: ?>
+                      <span class="badge bg-light text-muted border">ยังไม่ผูก LINE</span>
+                    <?php endif; ?>
+                  </div>
+                  <div class="d-flex flex-wrap gap-2">
+                    <?php if (can('identity.manage') && (string) $uRow['id'] !== (string) $user['id']): ?>
+                      <form method="post" class="d-inline">
+                        <input type="hidden" name="csrf_token" value="<?= h(csrf_token()) ?>">
+                        <input type="hidden" name="action" value="toggle_user_status">
+                        <input type="hidden" name="target_user_id" value="<?= h((string) $uRow['id']) ?>">
+                        <button type="submit" class="btn btn-sm btn-<?= $uRow['status'] === 'active' ? 'outline-secondary' : 'outline-success' ?>">
+                          <?= $uRow['status'] === 'active' ? 'ระงับ' : 'เปิดใช้' ?>
+                        </button>
+                      </form>
+                    <?php endif; ?>
+                    <?php if (can('identity.manage')): ?>
+                      <button
+                        type="button"
+                        class="btn btn-sm btn-outline-primary"
+                        data-bs-toggle="modal"
+                        data-bs-target="#editUserModal"
+                        data-id="<?= h((string) $uRow['id']) ?>"
+                        data-fullname="<?= h((string) ($uRow['full_name'] ?? '')) ?>"
+                        data-empcode="<?= h((string) ($uRow['employee_code'] ?? '')) ?>"
+                        data-username="<?= h((string) $uRow['username']) ?>"
+                        data-roleid="<?= h((string) ($uRow['primary_role_id'] ?? '')) ?>"
+                        data-scopemode="<?= h((string) ($uRow['scope_mode'] ?? 'branch')) ?>"
+                        data-branchid="<?= h((string) ($uRow['primary_branch_id'] ?? '')) ?>"
+                        data-lineuid="<?= h((string) ($uRow['line_user_id'] ?? '')) ?>"
+                        onclick="openEditUserModal(this)"
+                      >
+                        <i class="fa-solid fa-pen-to-square me-1"></i> แก้ไข
+                      </button>
+                    <?php endif; ?>
+                  </div>
+                </div>
+              </div>
+            <?php endforeach; ?>
+          </div>
+
+          <!-- มุมมองเดสก์ท็อป/แท็บเล็ต -->
+          <div class="d-none d-md-block table-responsive">
             <table class="table table-hover align-middle mb-0">
               <thead class="table-light">
                 <tr>
@@ -599,31 +703,31 @@ $userList = $usersStmt->fetchAll();
                   ?>
                   <tr>
                     <td>
-                      <div class="fw-semibold"><?= h($uRow['full_name'] ?: '-') ?></div>
-                      <div class="small text-muted"><?= h($uRow['employee_code'] ?: '-') ?></div>
+                      <div class="fw-semibold"><?= h((string) ($uRow['full_name'] ?: '-')) ?></div>
+                      <div class="small text-muted"><?= h((string) ($uRow['employee_code'] ?: '-')) ?></div>
                     </td>
-                    <td><code><?= h($uRow['username']) ?></code></td>
-                    <td class="small"><?= h($friendlyRole) ?></td>
-                    <td class="small"><?= h($uRow['scope_label']) ?></td>
+                    <td><code><?= h((string) $uRow['username']) ?></code></td>
+                    <td class="small"><?= h((string) $friendlyRole) ?></td>
+                    <td class="small"><?= h((string) $uRow['scope_label']) ?></td>
                     <td>
                       <?php if (!empty($uRow['line_user_id'])): ?>
-                        <span class="badge bg-success-subtle text-success border border-success-subtle" title="<?= h($uRow['line_user_id']) ?>">ผูกแล้ว</span>
+                        <span class="badge bg-success-subtle text-success border border-success-subtle" title="<?= h((string) $uRow['line_user_id']) ?>">ผูกแล้ว</span>
                       <?php else: ?>
                         <span class="badge bg-light text-muted border">ยังไม่ผูก</span>
                       <?php endif; ?>
                     </td>
                     <td>
-                      <?php if (can('identity.manage') && $uRow['id'] !== $user['id']): ?>
+                      <?php if (can('identity.manage') && (string) $uRow['id'] !== (string) $user['id']): ?>
                         <form method="post" class="d-inline">
                           <input type="hidden" name="csrf_token" value="<?= h(csrf_token()) ?>">
                           <input type="hidden" name="action" value="toggle_user_status">
-                          <input type="hidden" name="target_user_id" value="<?= h($uRow['id']) ?>">
+                          <input type="hidden" name="target_user_id" value="<?= h((string) $uRow['id']) ?>">
                           <button type="submit" class="btn btn-sm btn-<?= $uRow['status'] === 'active' ? 'outline-success' : 'outline-secondary' ?>">
                             <?= $uRow['status'] === 'active' ? 'ใช้งานอยู่' : 'ระงับชั่วคราว' ?>
                           </button>
                         </form>
                       <?php else: ?>
-                        <span class="badge bg-success"><?= h($uRow['status']) ?></span>
+                        <span class="badge bg-success"><?= h((string) $uRow['status']) ?></span>
                       <?php endif; ?>
                     </td>
                     <td class="text-end">
@@ -633,7 +737,7 @@ $userList = $usersStmt->fetchAll();
                           class="btn btn-sm btn-outline-primary"
                           data-bs-toggle="modal"
                           data-bs-target="#editUserModal"
-                          data-id="<?= h($uRow['id']) ?>"
+                          data-id="<?= h((string) $uRow['id']) ?>"
                           data-fullname="<?= h((string) ($uRow['full_name'] ?? '')) ?>"
                           data-empcode="<?= h((string) ($uRow['employee_code'] ?? '')) ?>"
                           data-username="<?= h((string) $uRow['username']) ?>"
@@ -658,9 +762,8 @@ $userList = $usersStmt->fetchAll();
   </main>
 
   <?php if (can('identity.manage')): ?>
-    <!-- Modal แก้ไขข้อมูลผู้ใช้งาน -->
     <div class="modal fade" id="editUserModal" tabindex="-1" aria-hidden="true">
-      <div class="modal-dialog modal-lg modal-dialog-centered">
+      <div class="modal-dialog modal-lg modal-dialog-centered modal-fullscreen-sm-down">
         <div class="modal-content border-0 shadow">
           <form method="post" autocomplete="off">
             <div class="modal-header bg-light">
@@ -684,7 +787,7 @@ $userList = $usersStmt->fetchAll();
                     <option value="">-- เลือกหน้าที่งาน --</option>
                     <?php foreach ($roleList as $r): ?>
                       <?php $label = $roleFriendlyLabels[$r['code']] ?? ($r['name'] . ' (' . $r['code'] . ')'); ?>
-                      <option value="<?= h($r['id']) ?>"><?= h($label) ?></option>
+                      <option value="<?= h((string) $r['id']) ?>"><?= h($label) ?></option>
                     <?php endforeach; ?>
                   </select>
                 </div>
@@ -717,7 +820,7 @@ $userList = $usersStmt->fetchAll();
                   <select name="branch_id" id="editBranchId" class="form-select">
                     <option value="">-- เลือกสาขา --</option>
                     <?php foreach ($branchList as $b): ?>
-                      <option value="<?= h($b['id']) ?>"><?= h($b['code']) ?> - <?= h($b['name']) ?></option>
+                      <option value="<?= h((string) $b['id']) ?>"><?= h((string) $b['code']) ?> - <?= h((string) $b['name']) ?></option>
                     <?php endforeach; ?>
                   </select>
                 </div>

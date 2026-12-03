@@ -4,6 +4,10 @@ require_once __DIR__ . '/includes/wo_extra_fields.php';
 require_once __DIR__ . '/includes/bootstrap.php';
 require_once __DIR__ . '/includes/line_notify.php';
 
+if (file_exists(__DIR__ . '/includes/work_order_attachments.php')) {
+    require_once __DIR__ . '/includes/work_order_attachments.php';
+}
+
 require_login();
 
 $user = current_user();
@@ -31,6 +35,7 @@ $statusOptions = [
     'in_progress' => 'กำลังซ่อม (In Progress)',
     'on_hold'     => 'รออะไหล่/พักงาน (On Hold)',
     'completed'   => 'ซ่อมเสร็จแล้ว (Completed)',
+    'closed'      => 'ปิดงานแล้ว (Closed)',
     'cancelled'   => 'ยกเลิก (Cancelled)',
 ];
 
@@ -52,11 +57,88 @@ function get_columns_wo(PDO $pdo, string $table): array
     return array_flip($stmt->fetchAll(PDO::FETCH_COLUMN));
 }
 
-$pdo = db();
-$flash = null;
-$lineNotifySummary = null;
+function detect_public_base_url_wo(): string
+{
+    $https = (!empty($_SERVER['HTTPS']) && strtolower((string) $_SERVER['HTTPS']) !== 'off')
+        || (!empty($_SERVER['HTTP_X_FORWARDED_PROTO']) && strtolower(trim(explode(',', (string) $_SERVER['HTTP_X_FORWARDED_PROTO'])[0])) === 'https')
+        || (!empty($_SERVER['HTTP_HOST']) && str_ends_with(strtolower((string) $_SERVER['HTTP_HOST']), '.trycloudflare.com'));
+    $scheme = $https ? 'https' : 'http';
+    $host = (string) ($_SERVER['HTTP_HOST'] ?? 'localhost:8080');
+    return $scheme . '://' . $host;
+}
 
-// ดึงรายชื่อสาขาที่ผู้ใช้เข้าถึงได้
+function normalize_wo_attachments(array $rawAttachments): array
+{
+    $normalized = [];
+    foreach ($rawAttachments as $att) {
+        if (!is_array($att)) {
+            continue;
+        }
+        $name = (string) ($att['original_name'] ?? $att['file_name'] ?? $att['filename'] ?? $att['name'] ?? 'attachment');
+        $mime = (string) ($att['mime_type'] ?? $att['mimetype'] ?? $att['type'] ?? '');
+        $url = trim((string) ($att['url'] ?? $att['download_url'] ?? $att['file_url'] ?? $att['view_url'] ?? ''));
+
+        if ($url === '') {
+            $rawPath = trim((string) ($att['file_path'] ?? $att['storage_path'] ?? $att['path'] ?? ''));
+            if ($rawPath !== '') {
+                $cleanPath = ltrim(str_replace('\\', '/', $rawPath), '/');
+                if (str_starts_with($cleanPath, 'public/')) {
+                    $cleanPath = substr($cleanPath, 7);
+                }
+                if (preg_match('#^https?://#i', $cleanPath)) {
+                    $url = $cleanPath;
+                } else {
+                    $url = '/' . $cleanPath;
+                }
+            } elseif (!empty($att['id'])) {
+                $url = '/work_order_attachment.php?id=' . urlencode((string) $att['id']);
+            }
+        }
+
+        if ($mime === '' && $name !== '') {
+            $ext = strtolower(pathinfo($name, PATHINFO_EXTENSION));
+            $mimeMap = [
+                'jpg'  => 'image/jpeg',
+                'jpeg' => 'image/jpeg',
+                'png'  => 'image/png',
+                'webp' => 'image/webp',
+                'gif'  => 'image/gif',
+                'pdf'  => 'application/pdf',
+            ];
+            $mime = $mimeMap[$ext] ?? 'application/octet-stream';
+        }
+
+        $normalized[] = [
+            'id'            => (string) ($att['id'] ?? ''),
+            'original_name' => $name,
+            'mime_type'     => $mime,
+            'url'           => $url,
+        ];
+    }
+    return $normalized;
+}
+
+function redirect_self_wo(array $preserveQuery = []): never
+{
+    $target = '/work_orders.php';
+    if ($preserveQuery) {
+        $qs = http_build_query($preserveQuery);
+        if ($qs !== '') {
+            $target .= '?' . $qs;
+        }
+    }
+    header('Location: ' . $target, true, 303);
+    exit;
+}
+
+$pdo = db();
+
+$flash = null;
+if (!empty($_SESSION['wo_flash']) && is_array($_SESSION['wo_flash'])) {
+    $flash = $_SESSION['wo_flash'];
+    unset($_SESSION['wo_flash']);
+}
+
 $hasAllBranches = !empty($user['has_all_branches']);
 $allowedBranchIds = array_values(array_filter(array_map('strval', (array) ($user['branch_ids'] ?? []))));
 
@@ -86,13 +168,12 @@ foreach ($branches as $b) {
     $branchMap[(string) $b['id']] = (string) $b['code'] . ' - ' . (string) $b['name'];
 }
 
-// ดึงข้อมูลทรัพย์สิน (assets) และยานพาหนะ (vehicles) หากมีตาราง
 $assets = [];
 if (table_exists_wo($pdo, 'assets')) {
     $aCols = get_columns_wo($pdo, 'assets');
     $labelExpr = isset($aCols['asset_code']) && isset($aCols['name'])
         ? "COALESCE(asset_code || ' - ' || name, name, id::text)"
-        : "COALESCE(id::text)";
+        : 'COALESCE(id::text)';
     $bCol = isset($aCols['branch_id']) ? 'branch_id' : 'NULL::uuid AS branch_id';
     $dCol = isset($aCols['service_domain']) ? "COALESCE(service_domain, 'facility')" : "'facility'";
     $aSql = "SELECT id, {$bCol}, {$dCol} AS service_domain, {$labelExpr} AS label FROM assets WHERE organization_id = :org";
@@ -132,6 +213,15 @@ if (table_exists_wo($pdo, 'vehicles')) {
     $vehicles = $vStmt->fetchAll();
 }
 
+$returnFilterQuery = array_filter([
+    'branch_id'      => trim((string) ($_GET['branch_id'] ?? '')),
+    'service_domain' => strtolower(trim((string) ($_GET['service_domain'] ?? ''))),
+    'status'         => strtolower(trim((string) ($_GET['status'] ?? ''))),
+    'priority'       => strtolower(trim((string) ($_GET['priority'] ?? ''))),
+    'q'              => trim((string) ($_GET['q'] ?? '')),
+    'machine_code'   => trim((string) ($_GET['machine_code'] ?? '')),
+], static fn(string $val): bool => $val !== '');
+
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     verify_csrf();
     $action = (string) ($_POST['action'] ?? 'create_wo');
@@ -165,7 +255,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 throw new RuntimeException('กรุณากรอกหัวข้อปัญหา');
             }
 
-            // เคารพ constraint chk_wo_target_exclusive (ห้ามใส่ asset_id และ vehicle_id พร้อมกัน)
             $assetId = null;
             $vehicleId = null;
             if ($serviceDomain === 'fleet') {
@@ -174,7 +263,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $assetId = $selectedAssetId !== '' ? $selectedAssetId : null;
             }
 
-            // รวมข้อมูลตัวเครื่อง / ทะเบียน / จุดที่ตั้งที่กรอกอิสระ เข้ากับรายละเอียด
             $detailParts = [];
             if ($manualMachineInfo !== '') {
                 $detailParts[] = "ข้อมูลเครื่อง/ทะเบียน (หน้างาน): {$manualMachineInfo}";
@@ -216,6 +304,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             ]);
             $woId = (string) $insStmt->fetchColumn();
 
+            $savedAttachments = [];
+            if (function_exists('cmms_save_work_order_attachments') && !empty($_FILES['attachments'])) {
+                $savedAttachments = cmms_save_work_order_attachments(
+                    $pdo,
+                    $orgId,
+                    $woId,
+                    $userId !== '' ? $userId : null,
+                    $_FILES['attachments'],
+                    'report'
+                );
+            }
+
             if (table_exists_wo($pdo, 'work_order_status_logs')) {
                 $logCols = get_columns_wo($pdo, 'work_order_status_logs');
                 if (isset($logCols['to_status'])) {
@@ -240,10 +340,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 'title'          => $title,
                 'machine_info'   => $manualMachineInfo,
                 'location_info'  => $manualLocationInfo,
+                'attachments'    => count($savedAttachments),
             ]);
 
-            // ส่งแจ้งเตือนเข้ากลุ่ม LINE ตามสายงานช่างและสาขา
             $branchLabel = $branchMap[$branchId] ?? $branchId;
+            $baseUrl = detect_public_base_url_wo();
             $lineText = "🛠️ แจ้งซ่อมใหม่: {$woNumber}\n"
                 . "สาขา: {$branchLabel}\n"
                 . "สายงาน: " . ($domainOptions[$serviceDomain] ?? strtoupper($serviceDomain)) . "\n"
@@ -252,11 +353,27 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 . ($manualMachineInfo !== '' ? "เครื่อง/ทะเบียน: {$manualMachineInfo}\n" : '')
                 . ($manualLocationInfo !== '' ? "จุดที่ตั้ง: {$manualLocationInfo}\n" : '')
                 . ($rawDescription !== '' ? "รายละเอียด: {$rawDescription}\n" : '')
+                . ($savedAttachments ? "ไฟล์แนบ: " . count($savedAttachments) . " ไฟล์\n" : '')
                 . "ผู้แจ้ง: {$actorName}";
 
             $pushResults = notify_work_order_to_line_groups($orgId, $branchId, $serviceDomain, $lineText);
             $sentOk = count(array_filter($pushResults, static fn(array $r): bool => !empty($r['ok'])));
             $sentTotal = count($pushResults);
+
+            if ($userId !== '' && function_exists('notify_user_by_id_line')) {
+                $reqMsg = function_exists('build_requester_wo_created_message')
+                    ? build_requester_wo_created_message([
+                        'wo_number'      => $woNumber,
+                        'title'          => $title,
+                        'branch_name'    => $branchLabel,
+                        'service_domain' => $domainOptions[$serviceDomain] ?? strtoupper($serviceDomain),
+                        'priority'       => $priorityOptions[$priority] ?? $priority,
+                        'asset_label'    => $manualMachineInfo,
+                        'detail_url'     => $baseUrl . '/work_orders.php',
+                    ])
+                    : "✅ รับเรื่องแจ้งซ่อม {$woNumber} เรียบร้อยแล้ว ({$title})";
+                notify_user_by_id_line($orgId, $userId, $reqMsg);
+            }
 
             if ($sentTotal > 0) {
                 $lineNotifySummary = "ส่งแจ้งเตือนกลุ่ม LINE แล้ว {$sentOk}/{$sentTotal} กลุ่ม";
@@ -264,10 +381,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $lineNotifySummary = "บันทึกใบแจ้งซ่อมแล้ว (ยังไม่ได้ผูกกลุ่ม LINE สำหรับสายงาน/สาขานี้)";
             }
 
-            $flash = [
+            $_SESSION['wo_flash'] = [
                 'type' => 'success',
                 'msg'  => "สร้างใบแจ้งซ่อม {$woNumber} เรียบร้อยแล้ว — {$lineNotifySummary}",
             ];
+            redirect_self_wo($returnFilterQuery);
         } elseif ($action === 'update_status') {
             $woId = trim((string) ($_POST['wo_id'] ?? ''));
             $newStatus = strtolower(trim((string) ($_POST['status'] ?? '')));
@@ -276,7 +394,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             }
 
             $curStmt = $pdo->prepare(
-                'SELECT id, wo_number, branch_id, service_domain, title, status FROM work_orders WHERE id = :id AND organization_id = :org AND deleted_at IS NULL'
+                'SELECT id, wo_number, requester_user_id, branch_id, service_domain, title, status FROM work_orders WHERE id = :id AND organization_id = :org AND deleted_at IS NULL'
             );
             $curStmt->execute(['id' => $woId, 'org' => $orgId]);
             $woRow = $curStmt->fetch();
@@ -317,28 +435,57 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
             write_audit($orgId, (string) $woRow['branch_id'], $userId !== '' ? $userId : null, 'work_order.status_changed', 'work_orders', $woId, ['status' => $oldStatus], ['status' => $newStatus]);
 
+            $statusLabel = $statusOptions[$newStatus] ?? $newStatus;
             $statusMsg = "🔄 อัปเดตสถานะ {$woRow['wo_number']}\n"
                 . "หัวข้อ: {$woRow['title']}\n"
-                . "สถานะ: " . ($statusOptions[$newStatus] ?? $newStatus) . "\n"
+                . "สถานะ: {$statusLabel}\n"
                 . "ผู้ดำเนินการ: {$actorName}";
             notify_work_order_to_line_groups($orgId, (string) $woRow['branch_id'], (string) $woRow['service_domain'], $statusMsg);
 
-            $flash = ['type' => 'success', 'msg' => "อัปเดตสถานะใบแจ้งซ่อม {$woRow['wo_number']} เป็น {$newStatus} เรียบร้อยแล้ว"];
+            $requesterUid = (string) ($woRow['requester_user_id'] ?? '');
+            if ($requesterUid !== '' && function_exists('notify_user_by_id_line')) {
+                $baseUrl = detect_public_base_url_wo();
+                $reqStatusMsg = function_exists('build_requester_wo_status_message')
+                    ? build_requester_wo_status_message([
+                        'wo_number'    => (string) $woRow['wo_number'],
+                        'title'        => (string) $woRow['title'],
+                        'status_label' => $statusLabel,
+                        'actor_name'   => $actorName,
+                        'detail_url'   => $baseUrl . '/work_orders.php',
+                    ])
+                    : $statusMsg;
+                notify_user_by_id_line($orgId, $requesterUid, $reqStatusMsg);
+            }
+
+            $_SESSION['wo_flash'] = [
+                'type' => 'success',
+                'msg'  => "อัปเดตสถานะใบแจ้งซ่อม {$woRow['wo_number']} เป็น {$statusLabel} เรียบร้อยแล้ว",
+            ];
+            redirect_self_wo($returnFilterQuery);
         }
     } catch (Throwable $e) {
         if ($pdo->inTransaction()) {
             $pdo->rollBack();
         }
-        $flash = ['type' => 'danger', 'msg' => $e->getMessage()];
+        $_SESSION['wo_flash'] = ['type' => 'danger', 'msg' => $e->getMessage()];
+        redirect_self_wo($returnFilterQuery);
     }
 }
 
-// ดึงรายการใบแจ้งซ่อมตามขอบเขตสาขา
-$listSql = 'SELECT wo.id, wo.wo_number, wo.branch_id, wo.service_domain, wo.priority, wo.status, wo.title, wo.description, wo.created_at,
-                   b.code AS branch_code, b.name AS branch_name
+$filterBranchId = trim((string) ($_GET['branch_id'] ?? ''));
+$filterDomain = strtolower(trim((string) ($_GET['service_domain'] ?? '')));
+$filterStatus = strtolower(trim((string) ($_GET['status'] ?? '')));
+$filterPriority = strtolower(trim((string) ($_GET['priority'] ?? '')));
+$filterQuery = trim((string) ($_GET['q'] ?? ''));
+
+$listSql = "SELECT wo.id, wo.wo_number, wo.branch_id, wo.requester_user_id, wo.service_domain, wo.priority, wo.status, wo.title, wo.description, wo.created_at,
+                   b.code AS branch_code, b.name AS branch_name,
+                   COALESCE(e.full_name, u.username, '-') AS requester_name
             FROM work_orders wo
             LEFT JOIN branches b ON b.id = wo.branch_id
-            WHERE wo.organization_id = :org AND wo.deleted_at IS NULL';
+            LEFT JOIN users u ON u.id = wo.requester_user_id
+            LEFT JOIN employees e ON e.id = u.employee_id
+            WHERE wo.organization_id = :org AND wo.deleted_at IS NULL";
 $listParams = ['org' => $orgId];
 
 if (!$hasAllBranches && $allowedBranchIds) {
@@ -349,14 +496,80 @@ if (!$hasAllBranches && $allowedBranchIds) {
         $listParams[$k] = $bid;
     }
     $listSql .= ' AND wo.branch_id IN (' . implode(',', $inPlaceholders) . ')';
+} elseif (!$hasAllBranches) {
+    $listSql .= ' AND 1 = 0';
 }
+
+if ($filterBranchId !== '' && isset($branchMap[$filterBranchId])) {
+    $listSql .= ' AND wo.branch_id = :f_branch';
+    $listParams['f_branch'] = $filterBranchId;
+}
+if ($filterDomain !== '' && isset($domainOptions[$filterDomain])) {
+    $listSql .= ' AND wo.service_domain = :f_domain';
+    $listParams['f_domain'] = $filterDomain;
+}
+if ($filterStatus !== '' && isset($statusOptions[$filterStatus])) {
+    $listSql .= ' AND wo.status = :f_status';
+    $listParams['f_status'] = $filterStatus;
+}
+if ($filterPriority !== '' && isset($priorityOptions[$filterPriority])) {
+    $listSql .= ' AND wo.priority = :f_priority';
+    $listParams['f_priority'] = $filterPriority;
+}
+if ($filterQuery !== '') {
+    $listSql .= " AND (
+        wo.wo_number ILIKE :f_q
+        OR wo.title ILIKE :f_q
+        OR COALESCE(wo.description, '') ILIKE :f_q
+        OR COALESCE(e.full_name, u.username, '') ILIKE :f_q
+    )";
+    $listParams['f_q'] = '%' . $filterQuery . '%';
+}
+
 $listSql .= ' ORDER BY wo.created_at DESC LIMIT 100';
 
 $listStmt = $pdo->prepare($listSql);
 $listStmt->execute($listParams);
 $workOrders = $listStmt->fetchAll();
 
-$defaultBranchId = $branches[0]['id'] ?? '';
+$attachmentsByWo = [];
+if ($workOrders && function_exists('cmms_get_work_order_attachments') && table_exists_wo($pdo, 'work_order_attachments')) {
+    foreach ($workOrders as $woItem) {
+        $wid = (string) $woItem['id'];
+        $rawAtts = cmms_get_work_order_attachments($pdo, $orgId, $wid);
+        $attachmentsByWo[$wid] = normalize_wo_attachments(is_array($rawAtts) ? $rawAtts : []);
+    }
+}
+
+$defaultBranchId = (string) ($branches[0]['id'] ?? '');
+$hasActiveFilter = ($filterBranchId !== '' || $filterDomain !== '' || $filterStatus !== '' || $filterPriority !== '' || $filterQuery !== '');
+
+$machineFilterRaw = trim((string) ($_GET['machine_code'] ?? ''));
+$machineFilterNorm = strtoupper(preg_replace('/\s+/', '', $machineFilterRaw));
+$machineHistoryGroups = [];
+foreach ($workOrders as $rowItem) {
+    $blobText = (string) ($rowItem['title'] ?? '') . ' ' . (string) ($rowItem['description'] ?? '');
+    if (preg_match('/(?:รหัสเครื่อง|ทะเบียน|Serial|code)\s*[:\-]?\s*([A-Za-z0-9\-_ก-ฮ]+)/iu', $blobText, $mCode)) {
+        $codeKey = strtoupper(trim((string) $mCode[1]));
+    } elseif (preg_match('/\b(0\d{2,}|[A-Za-z]{2,}-?\d{1,})\b/', $blobText, $mNum)) {
+        $codeKey = strtoupper(trim((string) $mNum[1]));
+    } else {
+        $codeKey = 'UNSPECIFIED';
+    }
+    if ($machineFilterNorm !== '' && stripos($codeKey, $machineFilterNorm) === false && mb_stripos($blobText, $machineFilterRaw) === false) {
+        continue;
+    }
+    if (!isset($machineHistoryGroups[$codeKey])) {
+        $machineHistoryGroups[$codeKey] = [
+            'code'          => $codeKey,
+            'count'         => 0,
+            'latest_status' => (string) ($rowItem['status'] ?? 'submitted'),
+            'items'         => [],
+        ];
+    }
+    $machineHistoryGroups[$codeKey]['count']++;
+    $machineHistoryGroups[$codeKey]['items'][] = $rowItem;
+}
 ?>
 <!doctype html>
 <html lang="th">
@@ -366,43 +579,54 @@ $defaultBranchId = $branches[0]['id'] ?? '';
   <title>ใบแจ้งซ่อม (Work Orders) | Enterprise CMMS</title>
   <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
   <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.2/css/all.min.css" rel="stylesheet">
+  <style>
+    body { overflow-x: hidden; }
+    .card, .card-body { min-width: 0; }
+  </style>
 </head>
 <body class="bg-light">
   <?php require __DIR__ . '/includes/nav.php'; ?>
 
-  <main class="container-fluid px-4 pb-5">
-    <div class="d-flex flex-wrap justify-content-between align-items-center mb-3 gap-2">
-      <div>
+  <main class="container-fluid px-3 px-md-4 pb-5">
+    <div class="d-flex flex-column flex-md-row justify-content-between align-items-md-center mb-3 gap-2">
+      <div class="min-w-0">
         <h4 class="fw-bold mb-0"><i class="fa-solid fa-clipboard-list text-primary me-2"></i>ใบแจ้งซ่อม (Work Orders)</h4>
-        <div class="small text-muted">แจ้งซ่อมแยกตามสาขาและสายงานช่าง พร้อมส่งแจ้งเตือนเข้ากลุ่ม LINE ทันที</div>
+        <div class="small text-muted">แจ้งซ่อมแยกตามสาขาและสายงานช่าง พร้อมส่งแจ้งเตือนเข้ากลุ่ม LINE และแจ้งกลับผู้แจ้งอัตโนมัติ</div>
       </div>
-      <?php if (can('org.manage') || can('audit.view')): ?>
-        <a href="/line_groups.php" class="btn btn-outline-success btn-sm">
-          <i class="fa-brands fa-line me-1"></i> ตั้งค่ากลุ่ม LINE ทีมช่าง
-        </a>
-      <?php endif; ?>
+      <div class="d-flex flex-wrap gap-2">
+        <?php if (file_exists(__DIR__ . '/calendar.php')): ?>
+          <a href="/calendar.php" class="btn btn-outline-primary btn-sm">
+            <i class="fa-regular fa-calendar-days me-1"></i> ปฏิทินงานส่วนกลาง
+          </a>
+        <?php endif; ?>
+        <?php if (can('org.manage') || can('audit.view')): ?>
+          <a href="/line_groups.php" class="btn btn-outline-success btn-sm">
+            <i class="fa-brands fa-line me-1"></i> ตั้งค่ากลุ่ม LINE ทีมช่าง
+          </a>
+        <?php endif; ?>
+      </div>
     </div>
 
     <?php if ($flash): ?>
-      <div class="alert alert-<?= h($flash['type']) ?> alert-dismissible fade show" role="alert">
-        <?= h($flash['msg']) ?>
-        <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
+      <div class="alert alert-<?= h((string) $flash['type']) ?> alert-dismissible fade show" role="alert">
+        <div class="text-break"><?= h((string) $flash['msg']) ?></div>
+        <button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="ปิด"></button>
       </div>
     <?php endif; ?>
 
-    <div class="card border-0 shadow-sm mb-4">
+    <div class="card border-0 shadow-sm mb-3 mb-md-4">
       <div class="card-header bg-white fw-bold py-3">
         <i class="fa-solid fa-plus text-success me-1"></i> เปิดใบแจ้งซ่อมใหม่
       </div>
       <div class="card-body">
-        <form method="post" id="woForm">
+        <form method="post" id="woForm" enctype="multipart/form-data">
           <input type="hidden" name="csrf_token" value="<?= h(csrf_token()) ?>">
           <input type="hidden" name="action" value="create_wo">
 
           <div class="row g-3 mb-3">
-            <div class="col-md-3">
+            <div class="col-12 col-md-3">
               <label class="form-label fw-semibold">สาขา *</label>
-              <select name="branch_id" class="form-select" required>
+              <select name="branch_id" id="woBranchSelect" class="form-select" required>
                 <option value="">-- เลือกสาขา --</option>
                 <?php foreach ($branches as $b): ?>
                   <option value="<?= h((string) $b['id']) ?>" <?= $defaultBranchId === (string) $b['id'] ? 'selected' : '' ?>>
@@ -412,7 +636,7 @@ $defaultBranchId = $branches[0]['id'] ?? '';
               </select>
             </div>
 
-            <div class="col-md-3">
+            <div class="col-12 col-md-3">
               <label class="form-label fw-semibold">สายงาน *</label>
               <select name="service_domain" id="serviceDomain" class="form-select" required>
                 <?php foreach ($domainOptions as $k => $v): ?>
@@ -421,7 +645,7 @@ $defaultBranchId = $branches[0]['id'] ?? '';
               </select>
             </div>
 
-            <div class="col-md-2">
+            <div class="col-12 col-md-2">
               <label class="form-label fw-semibold">ความเร่งด่วน *</label>
               <select name="priority" class="form-select" required>
                 <?php foreach ($priorityOptions as $k => $v): ?>
@@ -430,39 +654,43 @@ $defaultBranchId = $branches[0]['id'] ?? '';
               </select>
             </div>
 
-            <div class="col-md-4">
+            <div class="col-12 col-md-4">
               <label class="form-label fw-semibold">หัวข้อปัญหา *</label>
               <input type="text" name="title" class="form-control" placeholder="เช่น เครื่อง POS สาขากันทรลักษณ์ไม่พิมพ์ใบเสร็จ" required>
             </div>
           </div>
 
           <div class="row g-3 mb-3">
-            <div class="col-md-4" id="assetSelectGroup">
+            <div class="col-12 col-md-4" id="assetSelectGroup">
               <label class="form-label fw-semibold">เลือกทรัพย์สิน/เครื่องจากระบบ (ถ้ามี)</label>
-              <select name="asset_id" class="form-select">
+              <select name="asset_id" id="assetSelect" class="form-select">
                 <option value="">-- ไม่ระบุ / กรอกข้อมูลเครื่องเองด้านข้าง --</option>
                 <?php foreach ($assets as $a): ?>
-                  <option value="<?= h((string) $a['id']) ?>"><?= h((string) $a['label']) ?></option>
+                  <option value="<?= h((string) $a['id']) ?>" data-branch="<?= h((string) ($a['branch_id'] ?? '')) ?>">
+                    <?= h((string) $a['label']) ?>
+                  </option>
                 <?php endforeach; ?>
               </select>
             </div>
 
-            <div class="col-md-4 d-none" id="vehicleSelectGroup">
+            <div class="col-12 col-md-4 d-none" id="vehicleSelectGroup">
               <label class="form-label fw-semibold">เลือกทะเบียนรถจากระบบ (ถ้ามี)</label>
-              <select name="vehicle_id" class="form-select">
+              <select name="vehicle_id" id="vehicleSelect" class="form-select">
                 <option value="">-- ไม่ระบุ / กรอกทะเบียนรถเองด้านข้าง --</option>
                 <?php foreach ($vehicles as $v): ?>
-                  <option value="<?= h((string) $v['id']) ?>"><?= h((string) $v['label']) ?></option>
+                  <option value="<?= h((string) $v['id']) ?>" data-branch="<?= h((string) ($v['branch_id'] ?? '')) ?>">
+                    <?= h((string) $v['label']) ?>
+                  </option>
                 <?php endforeach; ?>
               </select>
             </div>
 
-            <div class="col-md-4">
+            <div class="col-12 col-md-4">
               <label class="form-label fw-semibold">รหัสเครื่อง / Serial / ทะเบียนรถ (กรอกเพิ่มได้)</label>
               <input type="text" name="manual_machine_info" class="form-control" placeholder="เช่น POS-02, S/N 99812, กข-4567 หรือเครื่องสำรอง">
             </div>
 
-            <div class="col-md-4">
+            <div class="col-12 col-md-4">
               <label class="form-label fw-semibold">จุดที่ตั้ง / จุดติดตั้ง (กรอกเพิ่มได้)</label>
               <input type="text" name="manual_location_info" class="form-control" placeholder="เช่น เคาน์เตอร์ 1, ห้องเย็นหลังร้าน, ลานจอดรถ">
             </div>
@@ -473,7 +701,20 @@ $defaultBranchId = $branches[0]['id'] ?? '';
             <textarea name="description" rows="2" class="form-control" placeholder="อาการเสียที่พบ ข้อความ Error หรือเวลาที่เริ่มเกิดปัญหา"></textarea>
           </div>
 
-          <button type="submit" class="btn btn-primary">
+          <div class="mb-3">
+            <label for="attachments" class="form-label fw-semibold">แนบรูปภาพ / เอกสารประกอบ (สูงสุด 5 ไฟล์, ไฟล์ละไม่เกิน 10 MB)</label>
+            <input
+              type="file"
+              class="form-control"
+              id="attachments"
+              name="attachments[]"
+              accept=".jpg,.jpeg,.png,.webp,.pdf,image/jpeg,image/png,image/webp,application/pdf"
+              multiple
+            >
+            <div class="form-text">รองรับไฟล์ JPG, PNG, WEBP และ PDF สำหรับแนบรูปหน้าจอ Error หรือจุดเกิดปัญหา</div>
+          </div>
+
+          <button type="submit" class="btn btn-primary w-100 w-md-auto" id="submitWoBtn">
             <i class="fa-solid fa-paper-plane me-1"></i> ส่งใบแจ้งซ่อม
           </button>
         </form>
@@ -481,10 +722,152 @@ $defaultBranchId = $branches[0]['id'] ?? '';
     </div>
 
     <div class="card border-0 shadow-sm">
-      <div class="card-header bg-white fw-bold py-3">
-        รายการใบแจ้งซ่อม (<?= count($workOrders) ?>)
+      <div class="card-header bg-white py-3">
+        <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+          <span class="fw-bold">
+            <i class="fa-solid fa-filter text-primary me-1"></i>
+            รายการใบแจ้งซ่อม (<?= count($workOrders) ?>)
+          </span>
+          <?php if ($hasActiveFilter): ?>
+            <a href="/work_orders.php" class="btn btn-sm btn-outline-secondary">
+              <i class="fa-solid fa-rotate-left me-1"></i> ล้างตัวกรองทั้งหมด
+            </a>
+          <?php endif; ?>
+        </div>
+
+        <form method="get" class="row g-2">
+          <div class="col-12 col-sm-6 col-md-2">
+            <select name="branch_id" class="form-select form-select-sm" aria-label="กรองตามสาขา">
+              <option value="">ทุกสาขา</option>
+              <?php foreach ($branches as $b): ?>
+                <option value="<?= h((string) $b['id']) ?>" <?= $filterBranchId === (string) $b['id'] ? 'selected' : '' ?>>
+                  <?= h((string) $b['code']) ?> - <?= h((string) $b['name']) ?>
+                </option>
+              <?php endforeach; ?>
+            </select>
+          </div>
+
+          <div class="col-12 col-sm-6 col-md-2">
+            <select name="service_domain" class="form-select form-select-sm" aria-label="กรองตามสายงาน">
+              <option value="">ทุกสายงาน</option>
+              <?php foreach ($domainOptions as $k => $v): ?>
+                <option value="<?= h($k) ?>" <?= $filterDomain === $k ? 'selected' : '' ?>><?= h($v) ?></option>
+              <?php endforeach; ?>
+            </select>
+          </div>
+
+          <div class="col-6 col-md-2">
+            <select name="status" class="form-select form-select-sm" aria-label="กรองตามสถานะ">
+              <option value="">ทุกสถานะ</option>
+              <?php foreach ($statusOptions as $k => $v): ?>
+                <option value="<?= h($k) ?>" <?= $filterStatus === $k ? 'selected' : '' ?>><?= h($v) ?></option>
+              <?php endforeach; ?>
+            </select>
+          </div>
+
+          <div class="col-6 col-md-2">
+            <select name="priority" class="form-select form-select-sm" aria-label="กรองตามความเร่งด่วน">
+              <option value="">ทุกความเร่งด่วน</option>
+              <?php foreach ($priorityOptions as $k => $v): ?>
+                <option value="<?= h($k) ?>" <?= $filterPriority === $k ? 'selected' : '' ?>><?= h($v) ?></option>
+              <?php endforeach; ?>
+            </select>
+          </div>
+
+          <div class="col-12 col-md-4 d-flex flex-column flex-sm-row gap-2">
+            <input
+              type="text"
+              name="q"
+              value="<?= h($filterQuery) ?>"
+              class="form-control form-control-sm"
+              placeholder="ค้นหาเลขที่ WO, หัวข้อ, รายละเอียด หรือผู้แจ้ง"
+            >
+            <button type="submit" class="btn btn-sm btn-primary flex-shrink-0">
+              <i class="fa-solid fa-magnifying-glass me-1"></i> กรอง
+            </button>
+          </div>
+        </form>
       </div>
-      <div class="table-responsive">
+
+      <div class="d-md-none list-group list-group-flush">
+        <?php if (!$workOrders): ?>
+          <div class="list-group-item text-center text-muted py-4 small">
+            <?= $hasActiveFilter ? 'ไม่พบรายการใบแจ้งซ่อมที่ตรงกับเงื่อนไขการกรอง' : 'ยังไม่มีรายการใบแจ้งซ่อมในขอบเขตสาขาของคุณ' ?>
+          </div>
+        <?php else: ?>
+          <?php foreach ($workOrders as $wo): ?>
+            <?php
+              $wid = (string) $wo['id'];
+              $woAtts = $attachmentsByWo[$wid] ?? [];
+              $branchDisplay = (string) (($wo['branch_code'] ?? '') ? ($wo['branch_code'] . ' - ' . $wo['branch_name']) : $wo['branch_id']);
+              $stKey = (string) ($wo['status'] ?? '');
+              $prKey = (string) ($wo['priority'] ?? '');
+              $dmKey = (string) ($wo['service_domain'] ?? '');
+              $modalPayload = [
+                'id'             => $wid,
+                'wo_number'      => (string) ($wo['wo_number'] ?? ''),
+                'branch_name'    => $branchDisplay,
+                'service_domain' => $domainOptions[$dmKey] ?? strtoupper($dmKey),
+                'priority'       => $priorityOptions[$prKey] ?? $prKey,
+                'status'         => $statusOptions[$stKey] ?? $stKey,
+                'title'          => (string) ($wo['title'] ?? ''),
+                'description'    => (string) ($wo['description'] ?? ''),
+                'requester_name' => (string) ($wo['requester_name'] ?? '-'),
+                'created_at'     => (string) ($wo['created_at'] ?? ''),
+                'attachments'    => $woAtts,
+              ];
+            ?>
+            <div class="list-group-item p-3">
+              <div class="d-flex justify-content-between align-items-center gap-2 mb-1">
+                <span class="font-monospace fw-bold small text-primary"><?= h((string) $wo['wo_number']) ?></span>
+                <span class="badge bg-primary"><?= h($statusOptions[$stKey] ?? $stKey) ?></span>
+              </div>
+
+              <div class="fw-bold text-break mb-1"><?= h((string) $wo['title']) ?></div>
+
+              <div class="d-flex flex-wrap gap-1 mb-2">
+                <span class="badge bg-light text-dark border"><?= h($branchDisplay) ?></span>
+                <span class="badge bg-secondary-subtle text-dark"><?= h(strtoupper($dmKey)) ?></span>
+                <span class="badge bg-warning-subtle text-dark"><?= h($priorityOptions[$prKey] ?? $prKey) ?></span>
+              </div>
+
+              <?php if (!empty($wo['description'])): ?>
+                <div class="small text-muted text-break mb-2"><?= nl2br(h((string) $wo['description'])) ?></div>
+              <?php endif; ?>
+
+              <?php if ($woAtts): ?>
+                <div class="small text-primary mb-2">
+                  <i class="fa-solid fa-paperclip me-1"></i> แนบไฟล์ <?= count($woAtts) ?> รายการ
+                </div>
+              <?php endif; ?>
+
+              <form method="post" action="/work_orders.php<?= $returnFilterQuery ? '?' . h(http_build_query($returnFilterQuery)) : '' ?>" class="d-flex gap-2 mb-2 status-update-form">
+                <input type="hidden" name="csrf_token" value="<?= h(csrf_token()) ?>">
+                <input type="hidden" name="action" value="update_status">
+                <input type="hidden" name="wo_id" value="<?= h($wid) ?>">
+                <select name="status" class="form-select form-select-sm" aria-label="อัปเดตสถานะ">
+                  <?php foreach ($statusOptions as $sk => $sv): ?>
+                    <option value="<?= h($sk) ?>" <?= $stKey === $sk ? 'selected' : '' ?>><?= h($sv) ?></option>
+                  <?php endforeach; ?>
+                </select>
+                <button type="submit" class="btn btn-sm btn-outline-primary flex-shrink-0">บันทึก</button>
+              </form>
+
+              <button
+                type="button"
+                class="btn btn-sm btn-outline-secondary w-100"
+                data-bs-toggle="modal"
+                data-bs-target="#woDetailModal"
+                onclick='openWorkOrderModal(<?= json_encode($modalPayload, JSON_UNESCAPED_UNICODE | JSON_HEX_APOS | JSON_HEX_TAG) ?>)'
+              >
+                <i class="fa-regular fa-eye me-1"></i> ดูรายละเอียดและไฟล์แนบ
+              </button>
+            </div>
+          <?php endforeach; ?>
+        <?php endif; ?>
+      </div>
+
+      <div class="d-none d-md-block table-responsive">
         <table class="table table-hover align-middle mb-0">
           <thead class="table-light">
             <tr>
@@ -493,42 +876,82 @@ $defaultBranchId = $branches[0]['id'] ?? '';
               <th>สายงาน / เร่งด่วน</th>
               <th>หัวข้อ</th>
               <th>สถานะ</th>
-              <th style="min-width: 210px;">อัปเดตสถานะ</th>
+              <th style="min-width: 220px;">อัปเดตสถานะ</th>
+              <th style="width: 125px;">รายละเอียด</th>
             </tr>
           </thead>
           <tbody>
             <?php if (!$workOrders): ?>
               <tr>
-                <td colspan="6" class="text-center text-muted py-4">ยังไม่มีรายการใบแจ้งซ่อมในขอบเขตสาขาของคุณ</td>
+                <td colspan="7" class="text-center text-muted py-4">
+                  <?= $hasActiveFilter ? 'ไม่พบรายการใบแจ้งซ่อมที่ตรงกับเงื่อนไขการกรอง' : 'ยังไม่มีรายการใบแจ้งซ่อมในขอบเขตสาขาของคุณ' ?>
+                </td>
               </tr>
             <?php else: ?>
               <?php foreach ($workOrders as $wo): ?>
+                <?php
+                  $wid = (string) $wo['id'];
+                  $woAtts = $attachmentsByWo[$wid] ?? [];
+                  $branchDisplay = (string) (($wo['branch_code'] ?? '') ? ($wo['branch_code'] . ' - ' . $wo['branch_name']) : $wo['branch_id']);
+                  $stKey = (string) ($wo['status'] ?? '');
+                  $prKey = (string) ($wo['priority'] ?? '');
+                  $dmKey = (string) ($wo['service_domain'] ?? '');
+                  $modalPayload = [
+                    'id'             => $wid,
+                    'wo_number'      => (string) ($wo['wo_number'] ?? ''),
+                    'branch_name'    => $branchDisplay,
+                    'service_domain' => $domainOptions[$dmKey] ?? strtoupper($dmKey),
+                    'priority'       => $priorityOptions[$prKey] ?? $prKey,
+                    'status'         => $statusOptions[$stKey] ?? $stKey,
+                    'title'          => (string) ($wo['title'] ?? ''),
+                    'description'    => (string) ($wo['description'] ?? ''),
+                    'requester_name' => (string) ($wo['requester_name'] ?? '-'),
+                    'created_at'     => (string) ($wo['created_at'] ?? ''),
+                    'attachments'    => $woAtts,
+                  ];
+                ?>
                 <tr>
                   <td class="font-monospace fw-semibold"><?= h((string) $wo['wo_number']) ?></td>
-                  <td class="small"><?= h((string) (($wo['branch_code'] ?? '') ? ($wo['branch_code'] . ' - ' . $wo['branch_name']) : $wo['branch_id'])) ?></td>
+                  <td class="small"><?= h($branchDisplay) ?></td>
                   <td class="small">
-                    <span class="badge bg-secondary-subtle text-dark"><?= h(strtoupper((string) $wo['service_domain'])) ?></span>
-                    <span class="badge bg-warning-subtle text-dark"><?= h((string) $wo['priority']) ?></span>
+                    <span class="badge bg-secondary-subtle text-dark"><?= h(strtoupper($dmKey)) ?></span>
+                    <span class="badge bg-warning-subtle text-dark"><?= h($priorityOptions[$prKey] ?? $prKey) ?></span>
                   </td>
                   <td>
                     <div class="fw-semibold"><?= h((string) $wo['title']) ?></div>
                     <?php if (!empty($wo['description'])): ?>
                       <div class="small text-muted text-break"><?= nl2br(h((string) $wo['description'])) ?></div>
                     <?php endif; ?>
+                    <?php if ($woAtts): ?>
+                      <div class="small text-primary mt-1">
+                        <i class="fa-solid fa-paperclip me-1"></i> แนบไฟล์ <?= count($woAtts) ?> รายการ
+                      </div>
+                    <?php endif; ?>
                   </td>
-                  <td><span class="badge bg-primary"><?= h((string) $wo['status']) ?></span></td>
+                  <td><span class="badge bg-primary"><?= h($statusOptions[$stKey] ?? $stKey) ?></span></td>
                   <td>
-                    <form method="post" class="d-flex gap-1">
+                    <form method="post" action="/work_orders.php<?= $returnFilterQuery ? '?' . h(http_build_query($returnFilterQuery)) : '' ?>" class="d-flex gap-1 status-update-form">
                       <input type="hidden" name="csrf_token" value="<?= h(csrf_token()) ?>">
                       <input type="hidden" name="action" value="update_status">
-                      <input type="hidden" name="wo_id" value="<?= h((string) $wo['id']) ?>">
+                      <input type="hidden" name="wo_id" value="<?= h($wid) ?>">
                       <select name="status" class="form-select form-select-sm">
                         <?php foreach ($statusOptions as $sk => $sv): ?>
-                          <option value="<?= h($sk) ?>" <?= (string) $wo['status'] === $sk ? 'selected' : '' ?>><?= h($sv) ?></option>
+                          <option value="<?= h($sk) ?>" <?= $stKey === $sk ? 'selected' : '' ?>><?= h($sv) ?></option>
                         <?php endforeach; ?>
                       </select>
                       <button type="submit" class="btn btn-sm btn-outline-primary">บันทึก</button>
                     </form>
+                  </td>
+                  <td>
+                    <button
+                      type="button"
+                      class="btn btn-sm btn-outline-secondary w-100"
+                      data-bs-toggle="modal"
+                      data-bs-target="#woDetailModal"
+                      onclick='openWorkOrderModal(<?= json_encode($modalPayload, JSON_UNESCAPED_UNICODE | JSON_HEX_APOS | JSON_HEX_TAG) ?>)'
+                    >
+                      <i class="fa-regular fa-eye me-1"></i> เปิดดู
+                    </button>
                   </td>
                 </tr>
               <?php endforeach; ?>
@@ -537,21 +960,202 @@ $defaultBranchId = $branches[0]['id'] ?? '';
         </table>
       </div>
     </div>
+
+    <div class="card border-0 shadow-sm mt-3 mt-md-4">
+      <div class="card-header bg-white fw-bold d-flex flex-column flex-md-row justify-content-between align-items-md-center gap-2 py-3">
+        <span class="text-break">ประวัติการซ่อมตามรหัสเครื่อง (อ้างอิงจากใบแจ้งซ่อมในขอบเขตสิทธิ์ของคุณ)</span>
+        <form method="get" class="d-flex flex-column flex-sm-row gap-2">
+          <input type="text" name="machine_code" value="<?= h($machineFilterRaw) ?>" placeholder="เช่น 001, 002, POS-02" class="form-control form-control-sm">
+          <div class="d-flex gap-2">
+            <button type="submit" class="btn btn-sm btn-primary flex-fill text-nowrap">ค้นหาประวัติ</button>
+            <a href="/work_orders.php" class="btn btn-sm btn-outline-secondary text-nowrap">ล้าง</a>
+          </div>
+        </form>
+      </div>
+      <div class="card-body">
+        <?php if (empty($machineHistoryGroups)): ?>
+          <div class="text-muted small py-2">ไม่พบประวัติการซ่อมตามรหัสเครื่องที่ค้นหา</div>
+        <?php else: ?>
+          <div class="row g-3">
+            <?php foreach ($machineHistoryGroups as $grp): ?>
+              <div class="col-12 col-md-6">
+                <div class="border rounded p-3 h-100 bg-light-subtle">
+                  <div class="d-flex justify-content-between align-items-center gap-2 mb-2">
+                    <strong class="text-primary text-break">รหัสอ้างอิง: <?= h((string) $grp['code']) ?></strong>
+                    <span class="badge bg-dark flex-shrink-0">ซ่อมแล้ว <?= (int) $grp['count'] ?> ครั้ง</span>
+                  </div>
+                  <ul class="list-unstyled small mb-0">
+                    <?php foreach ($grp['items'] as $it): ?>
+                      <?php $itSt = (string) ($it['status'] ?? 'submitted'); ?>
+                      <li class="py-1 border-top">
+                        <span class="badge bg-secondary"><?= h($statusOptions[$itSt] ?? $itSt) ?></span>
+                        <strong class="text-break"><?= h((string) ($it['wo_number'] ?? '')) ?></strong> - <span class="text-break"><?= h((string) ($it['title'] ?? '')) ?></span>
+                        <div class="text-muted"><?= h((string) ($it['created_at'] ?? '')) ?></div>
+                      </li>
+                    <?php endforeach; ?>
+                  </ul>
+                </div>
+              </div>
+            <?php endforeach; ?>
+          </div>
+        <?php endif; ?>
+      </div>
+    </div>
   </main>
+
+  <div class="modal fade" id="woDetailModal" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog modal-lg modal-dialog-scrollable modal-fullscreen-sm-down">
+      <div class="modal-content">
+        <div class="modal-header">
+          <h5 class="modal-title fw-bold text-break" id="woModalTitle">รายละเอียดใบแจ้งซ่อม</h5>
+          <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="ปิด"></button>
+        </div>
+        <div class="modal-body">
+          <div class="row g-2 mb-3 small">
+            <div class="col-12 col-md-6 text-break"><strong>สาขา:</strong> <span id="woModalBranch">-</span></div>
+            <div class="col-12 col-md-6 text-break"><strong>สายงาน / ความเร่งด่วน:</strong> <span id="woModalDomainPriority">-</span></div>
+            <div class="col-12 col-md-6 text-break"><strong>สถานะ:</strong> <span id="woModalStatus">-</span></div>
+            <div class="col-12 col-md-6 text-break"><strong>ผู้แจ้ง / เวลา:</strong> <span id="woModalRequester">-</span></div>
+          </div>
+
+          <div class="mb-3">
+            <div class="fw-semibold mb-1">หัวข้อปัญหา</div>
+            <div class="p-2 bg-light rounded border text-break" id="woModalSubject">-</div>
+          </div>
+
+          <div class="mb-3">
+            <div class="fw-semibold mb-1">รายละเอียดเพิ่มเติม</div>
+            <div class="p-2 bg-light rounded border text-break" style="white-space: pre-line;" id="woModalDesc">-</div>
+          </div>
+
+          <div>
+            <div class="fw-semibold mb-2">ไฟล์แนบ (<span id="woModalAttachCount">0</span>)</div>
+            <div id="woModalAttachments" class="row g-2"></div>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary w-100 w-sm-auto" data-bs-dismiss="modal">ปิด</button>
+        </div>
+      </div>
+    </div>
+  </div>
 
   <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
   <script>
     const domainSel = document.getElementById('serviceDomain');
+    const branchSel = document.getElementById('woBranchSelect');
     const assetGrp = document.getElementById('assetSelectGroup');
     const vehicleGrp = document.getElementById('vehicleSelectGroup');
+    const assetSelect = document.getElementById('assetSelect');
+    const vehicleSelect = document.getElementById('vehicleSelect');
+
+    function filterOptionsByBranch(selectEl, selectedBranch) {
+      if (!selectEl) return;
+      Array.from(selectEl.options).forEach(function (opt) {
+        if (!opt.value) {
+          opt.hidden = false;
+          return;
+        }
+        const optBranch = opt.dataset.branch || '';
+        const match = !selectedBranch || !optBranch || optBranch === selectedBranch;
+        opt.hidden = !match;
+        if (!match && opt.selected) {
+          selectEl.value = '';
+        }
+      });
+    }
+
     function syncTargetPicker() {
       const isFleet = domainSel && domainSel.value === 'fleet';
-      assetGrp.classList.toggle('d-none', isFleet);
-      vehicleGrp.classList.toggle('d-none', !isFleet);
+      assetGrp?.classList.toggle('d-none', isFleet);
+      vehicleGrp?.classList.toggle('d-none', !isFleet);
+      const currentBranch = branchSel ? branchSel.value : '';
+      filterOptionsByBranch(assetSelect, currentBranch);
+      filterOptionsByBranch(vehicleSelect, currentBranch);
     }
+
     domainSel?.addEventListener('change', syncTargetPicker);
+    branchSel?.addEventListener('change', syncTargetPicker);
     syncTargetPicker();
+
+    document.querySelectorAll('form').forEach(function (formEl) {
+      formEl.addEventListener('submit', function () {
+        const submitBtn = formEl.querySelector('button[type="submit"]');
+        if (submitBtn && formEl.method.toLowerCase() === 'post') {
+          submitBtn.disabled = true;
+        }
+      });
+    });
+
+    function escapeHtmlWo(str) {
+      return String(str ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#039;');
+    }
+
+    function isSafeAttachmentUrl(rawUrl) {
+      if (!rawUrl || typeof rawUrl !== 'string') return false;
+      const trimmed = rawUrl.trim();
+      if (trimmed === '' || trimmed === '#') return false;
+      return /^(https?:\/\/|\/)/i.test(trimmed) && !/^javascript:/i.test(trimmed);
+    }
+
+    function openWorkOrderModal(data) {
+      document.getElementById('woModalTitle').textContent = 'รายละเอียดใบแจ้งซ่อม: ' + (data.wo_number || '');
+      document.getElementById('woModalBranch').textContent = data.branch_name || '-';
+      document.getElementById('woModalDomainPriority').textContent = (data.service_domain || '-') + ' / ' + (data.priority || '-');
+      document.getElementById('woModalStatus').textContent = data.status || '-';
+      document.getElementById('woModalRequester').textContent = (data.requester_name || '-') + (data.created_at ? ' (' + data.created_at + ')' : '');
+      document.getElementById('woModalSubject').textContent = data.title || '-';
+      document.getElementById('woModalDesc').textContent = data.description || '-';
+
+      const list = Array.isArray(data.attachments) ? data.attachments : [];
+      document.getElementById('woModalAttachCount').textContent = String(list.length);
+      const container = document.getElementById('woModalAttachments');
+      container.innerHTML = '';
+
+      if (list.length === 0) {
+        container.innerHTML = '<div class="col-12 text-muted small">ไม่มีไฟล์แนบในใบงานนี้</div>';
+        return;
+      }
+
+      list.forEach(function (att) {
+        const col = document.createElement('div');
+        col.className = 'col-12 col-md-6';
+        const mime = typeof att.mime_type === 'string' ? att.mime_type.toLowerCase() : '';
+        const safeName = escapeHtmlWo(att.original_name || 'attachment');
+        const hasValidUrl = isSafeAttachmentUrl(att.url);
+        const safeUrl = hasValidUrl ? escapeHtmlWo(att.url.trim()) : '';
+        const isImage = hasValidUrl && (mime.startsWith('image/') || /\.(jpg|jpeg|png|webp|gif)$/i.test(safeUrl));
+
+        const actionHtml = hasValidUrl
+          ? `<a href="${safeUrl}" target="_blank" rel="noopener noreferrer" class="btn btn-sm btn-outline-primary w-100">
+               <i class="fa-solid fa-arrow-up-right-from-square me-1"></i> เปิดดูไฟล์
+             </a>`
+          : `<span class="badge bg-warning-subtle text-dark">ไม่พบลิงก์ไฟล์แนบ</span>`;
+
+        col.innerHTML = `
+          <div class="border rounded p-2 h-100 d-flex flex-column justify-content-between">
+            <div>
+              <div class="fw-semibold small text-truncate mb-1" title="${safeName}">${safeName}</div>
+              ${isImage
+                ? `<a href="${safeUrl}" target="_blank" rel="noopener noreferrer">
+                     <img src="${safeUrl}" alt="${safeName}" class="img-fluid rounded mb-2" style="max-height: 180px; object-fit: cover;">
+                   </a>`
+                : `<div class="py-3 text-center bg-light rounded mb-2 small text-muted">
+                     <i class="fa-regular fa-file-lines fa-2x d-block mb-1"></i>เอกสารแนบ
+                   </div>`
+              }
+            </div>
+            <div>${actionHtml}</div>
+          </div>
+        `;
+        container.appendChild(col);
+      });
+    }
   </script>
 </body>
 </html>
-<div class="container-fluid py-2 px-4 d-flex justify-content-end"><a href="calendar.php" class="btn btn-outline-primary btn-sm">เธเธเธดเธ—เธดเธเธเธฒเธเธชเนเธงเธเธเธฅเธฒเธ</a></div>
