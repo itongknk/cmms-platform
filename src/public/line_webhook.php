@@ -484,20 +484,17 @@ foreach ($payload['events'] as $event) {
             if ($linkResult !== null) {
                 $replyText = (string) ($linkResult['message'] ?? '');
             } elseif ($eventType === 'follow') {
-                if ($matchedUserId === null) {
-                    $replyText = "ยินดีต้อนรับสู่ระบบแจ้งซ่อม CMMS ครับ 👋\n"
-                        . "เริ่มต้นใช้งานง่ายๆ ใน 2 ขั้นตอน:\n"
-                        . "1) กดลิงก์ด้านล่างเพื่อลงทะเบียน / ผูกบัญชี LINE ครั้งแรก\n"
-                        . "2) เลือกสาขาและกดยืนยัน จากนั้นเปิดใบแจ้งซ่อมและรับแจ้งเตือนสถานะผ่านแชตนี้ได้ทันที\n\n"
-                        . "👉 ลงทะเบียน / เข้าสู่ระบบด้วย LINE:\n" . $lineLoginUrl;
-                } else {
-                    $replyText = "ยินดีต้อนรับกลับมาครับ 👋 บัญชี LINE ของคุณผูกกับระบบ CMMS เรียบร้อยแล้ว\n"
-                        . "สามารถเปิดใบแจ้งซ่อมได้ทันทีที่นี่ครับ:\n" . $workOrdersUrl;
-                }
+    if ($matchedUserId === null) {
+        $replyText = "ยินดีต้อนรับสู่ระบบแจ้งซ่อม CMMS ครับ\n"
+            . "ใช้เวลาลงทะเบียน/ผูกบัญชีไม่นาน เลือกสาขาแล้วเริ่มใช้งานได้เลย\n"
+            . "ลงทะเบียน / ผูกบัญชี LINE: " . $lineLoginUrl;
+    } else {
+        $replyText = "ยินดีต้อนรับกลับครับ บัญชี LINE ของคุณผูกกับระบบ CMMS เรียบร้อยแล้ว\n"
+            . "เปิดหน้าใบแจ้งซ่อม: " . $workOrdersUrl;
+    }
             } elseif ($intent === 'login' || $matchedUserId === null) {
-                $replyText = "บัญชี LINE นี้ยังไม่ได้ลงทะเบียนหรือผูกกับระบบ CMMS\n"
-                    . "กดลิงก์ด้านล่างเพื่อลงทะเบียนด้วย LINE (ใช้เวลาไม่ถึง 1 นาที) แล้วเริ่มแจ้งซ่อมได้ทันทีครับ:\n"
-                    . $lineLoginUrl;
+    $replyText = "บัญชี LINE นี้ยังไม่ได้ผูกกับระบบ CMMS\n"
+        . "กดลิงก์เพื่อลงทะเบียน / ผูกบัญชี LINE: " . $lineLoginUrl;
             } else {
                 $sug = cmms_suggest_domain_priority($rawText);
                     $sep = (strpos($workOrdersUrl, '?') !== false) ? '&' : '?';
