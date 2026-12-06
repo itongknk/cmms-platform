@@ -3,6 +3,7 @@
 declare(strict_types=1);
 
 require_once __DIR__ . '/includes/bootstrap.php';
+require_once __DIR__ . '/includes/line_notify.php';
 
 $pendingLine = $_SESSION['pending_line_profile'] ?? null;
 if (!is_array($pendingLine) || empty($pendingLine['line_user_id'])) {
@@ -103,6 +104,36 @@ $checkExisting = db()->prepare(
 $checkExisting->execute(['org' => $orgId, 'lid' => $lineUserId]);
 if ($existingUserId = $checkExisting->fetchColumn()) {
     unset($_SESSION['pending_line_profile']);
+    /* REGISTER_LINE_ADMIN_NOTIFY_START */
+                try {
+                    if (function_exists('notify_admins_new_line_registration')) {
+                        $branchIdNotify = trim((string)($formData['branch_id'] ?? ''));
+                        $branchNameNotify = $branchIdNotify !== '' ? $branchIdNotify : 'ยังไม่ระบุสาขา';
+                        if ($branchIdNotify !== '' && isset($pdo) && $pdo instanceof PDO) {
+                            $stBr = $pdo->prepare("SELECT COALESCE(NULLIF(TRIM(name), ''), NULLIF(TRIM(code), ''), id::text) AS label FROM branches WHERE id = :bid LIMIT 1");
+                            $stBr->execute([':bid' => $branchIdNotify]);
+                            $bRow = $stBr->fetch(PDO::FETCH_ASSOC);
+                            if (!empty($bRow['label'])) {
+                                $branchNameNotify = (string)$bRow['label'];
+                            }
+                        }
+                        $scheme = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') ? 'https' : 'http';
+                        $host = (string)($_SERVER['HTTP_HOST'] ?? '');
+                        $loginUrlNotify = $host !== '' ? ($scheme . '://' . $host . '/org_users.php') : '';
+                        notify_admins_new_line_registration(
+                            (string)$orgId,
+                            $branchIdNotify !== '' ? $branchIdNotify : null,
+                            (string)($formData['full_name'] ?? ''),
+                            (string)($empCode ?? '-'),
+                            (string)$branchNameNotify,
+                            $loginUrlNotify
+                        );
+                    }
+                } catch (Throwable $notifyErr) {
+                    error_log('register_line admin LINE notify skipped: ' . $notifyErr->getMessage());
+                }
+    /* REGISTER_LINE_ADMIN_NOTIFY_END */
+
     complete_line_session_login(db(), (string) $existingUserId, $lineDisplayName, $lineUserId);
     header('Location: /work_orders.php');
     exit;
