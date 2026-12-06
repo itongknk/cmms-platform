@@ -375,52 +375,8 @@ try {
   </style>
 </head>
 <body class="bg-light <?= !empty($isExecutiveView) ? 'exec-audience-mode' : '' ?>">
-  <nav class="navbar navbar-expand-lg navbar-dark bg-dark mb-3 mb-md-4 shadow-sm">
-    <div class="container-fluid px-3 px-md-4">
-      <a class="navbar-brand fw-bold text-truncate" href="/index.php">
-        <i class="fa-solid fa-screwdriver-wrench text-info me-2"></i>Enterprise CMMS
-      </a>
-      <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#mainNav" aria-label="เปิดเมนู">
-        <span class="navbar-toggler-icon"></span>
-      </button>
-      <div class="collapse navbar-collapse" id="mainNav">
-        <ul class="navbar-nav me-auto mb-2 mb-lg-0">
-          <li class="nav-item">
-            <a class="nav-link active fw-semibold" href="/index.php"><i class="fa-solid fa-gauge-high me-1"></i> ภาพรวม</a>
-          </li>
-          <li class="nav-item">
-            <a class="nav-link" href="/work_orders.php"><i class="fa-solid fa-clipboard-list me-1"></i> ใบแจ้งซ่อม</a>
-          </li>
-          <?php if (can('org.manage') || can('identity.manage')): ?>
-            <li class="nav-item">
-              <a class="nav-link" href="/org_users.php"><i class="fa-solid fa-building-user me-1"></i> สาขาและผู้ใช้งาน</a>
-            </li>
-          <?php endif; ?>
-          <?php if (can('org.manage') || can('audit.view')): ?>
-            <li class="nav-item">
-              <a class="nav-link" href="/line_groups.php"><i class="fa-brands fa-line me-1"></i> กลุ่ม LINE</a>
-            </li>
-            <li class="nav-item">
-              <a class="nav-link" href="/settings.php"><i class="fa-solid fa-sliders me-1"></i> ตั้งค่าระบบและโทเคน</a>
-            </li>
-          <?php endif; ?>
-        </ul>
-        <div class="d-flex flex-column flex-lg-row align-items-lg-center gap-2 text-white pt-2 pt-lg-0 border-top border-lg-0 border-secondary">
-          <div class="text-start text-lg-end small">
-            <div class="fw-semibold text-break"><?= h((string) ($user['full_name'] ?? $user['username'] ?? 'User')) ?></div>
-            <div class="text-white-50 text-break" style="font-size: 0.75rem;">
-              <?= h((string) ($user['roles_label'] ?? '')) ?> · <?= h((string) ($user['organization_name'] ?? '')) ?>
-            </div>
-          </div>
-          <a href="/logout.php" class="btn btn-outline-light btn-sm align-self-start align-self-lg-center">
-            <i class="fa-solid fa-right-from-bracket me-1"></i> ออกจากระบบ
-          </a>
-        </div>
-      </div>
-    </div>
-  </nav>
-
-  <main class="container-fluid px-3 px-md-4 pb-5">
+  <?php require __DIR__ . '/includes/nav.php'; ?>
+<main class="container-fluid px-3 px-md-4 pb-5">
 <!-- EXEC_VIEW_UI_START -->
 <?php if (!empty($isExecutiveView)): ?>
 <?php
