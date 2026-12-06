@@ -194,7 +194,35 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 'scope_mode' => $scopeMode,
             ]);
 
-            redirect_org_users('success', "เพิ่มผู้ใช้งาน {$fullName} ({$username}) เรียบร้อยแล้ว");
+            /* ORG_USER_CREATE_LINE_NOTIFY_START */
+try {
+    $lineNotifyFile = __DIR__ . '/includes/line_notify.php';
+    if (is_file($lineNotifyFile)) {
+        require_once $lineNotifyFile;
+    }
+    if (function_exists('notify_admins_new_line_registration')) {
+        $branchLabelNotify = ($scopeMode === 'all')
+            ? 'ทุกสาขา'
+            : ($branchId !== '' ? $branchId : 'ยังไม่ผูกสาขา');
+        $empCodeNotify = $empCode !== '' ? $empCode : '-';
+        notify_admins_new_line_registration(
+            (string)$orgId,
+            $branchId !== '' ? (string)$branchId : null,
+            (string)$fullName,
+            (string)$empCodeNotify,
+            (string)$branchLabelNotify,
+            ''
+        );
+    }
+} catch (Throwable $notifyErr) {
+    error_log('org_users new user LINE notify skipped: ' . $notifyErr->getMessage());
+}
+$msgCreated = "เพิ่มผู้ใช้งาน {$fullName} ({$username}) เรียบร้อยแล้ว";
+if ($scopeMode !== 'all' && $branchId === '') {
+    $msgCreated .= " — คำเตือน: ยังไม่ได้ผูกสาขา กรุณาเลือกสาขาให้ผู้ใช้นี้ก่อนใช้งานตามสาขา";
+}
+redirect_org_users('success', $msgCreated);
+/* ORG_USER_CREATE_LINE_NOTIFY_END */
         } elseif ($action === 'update_user') {
             if (!can('identity.manage')) {
                 throw new RuntimeException('ไม่มีสิทธิ์แก้ไขข้อมูลผู้ใช้งาน');
@@ -668,7 +696,12 @@ $userList = $usersStmt->fetchAll();
                         data-username="<?= h((string) $uRow['username']) ?>"
                         data-roleid="<?= h((string) ($uRow['primary_role_id'] ?? '')) ?>"
                         data-scopemode="<?= h((string) ($uRow['scope_mode'] ?? 'branch')) ?>"
-                        data-branchid="<?= h((string) ($uRow['primary_branch_id'] ?? '')) ?>"
+                        data-branchid="<?= h((string) ($uRow['primary_branch_id'] ?? '')) ?>
+/* ORG_USER_UNLINKED_BRANCH_BADGE_START */
+<?php if (empty($uRow['primary_branch_id'])): ?>
+  <span class="badge bg-warning-subtle text-warning-emphasis border border-warning-subtle ms-1">ยังไม่ผูกสาขา</span>
+<?php endif; ?>
+/* ORG_USER_UNLINKED_BRANCH_BADGE_END */"
                         data-lineuid="<?= h((string) ($uRow['line_user_id'] ?? '')) ?>"
                         onclick="openEditUserModal(this)"
                       >
