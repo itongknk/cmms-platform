@@ -23,6 +23,11 @@ $currentPage = basename($_SERVER['SCRIPT_NAME'] ?? '');
               <i class="fa-solid fa-building-user me-1"></i> สาขาและผู้ใช้งาน
             </a>
           </li>
+<!-- NAV_ASSETS_LINK_START -->
+<li class="nav-item">
+  <a class="nav-link <?= ($currentPage ?? '') === 'assets.php' ? 'active fw-semibold' : '' ?>" href="/assets.php">ทะเบียนอุปกรณ์</a>
+</li>
+<!-- NAV_ASSETS_LINK_END -->
         <?php endif; ?>
         <?php if (can('audit.view') || can('org.manage')): ?>
           <li class="nav-item">

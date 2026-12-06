@@ -210,29 +210,68 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && (string)($_POST['action'] ?? '') ==
         $stWo->execute([':id' => $targetWoId, ':org' => $orgVal]);
         $woRow = $stWo->fetch(PDO::FETCH_ASSOC);
         if ($woRow) {
-            $codeToUse = $customCode !== '' ? $customCode : trim((string)$woRow['title']);
-            $newAssetId = findOrCreateAssetFromWorkOrder(
-                $pdo,
-                [
-                    'save_machine_to_registry' => '1',
-                    'asset_code'               => $codeToUse,
-                    'serial_number'            => $codeToUse,
-                    'title'                    => (string)$woRow['title'],
-                    'description'              => (string)($woRow['description'] ?? ''),
-                ],
-                (string)$woRow['organization_id'],
-                (string)$woRow['branch_id'],
-                !empty($woRow['location_id']) ? (string)$woRow['location_id'] : null,
-                (string)($woRow['service_domain'] ?? 'general'),
-                (string)$woRow['wo_number']
-            );
-            if ($newAssetId !== null && $newAssetId !== '') {
-                $updWo = $pdo->prepare("UPDATE work_orders SET asset_id = :aid, updated_at = NOW() WHERE id = :id");
-                $updWo->execute([':aid' => $newAssetId, ':id' => $woRow['id']]);
-                $_SESSION['flash_success'] = 'เพิ่มเข้าทะเบียนอุปกรณ์และผูกกับ ' . (string)$woRow['wo_number'] . ' เรียบร้อยแล้ว';
-            } else {
-                $_SESSION['flash_error'] = 'ไม่สามารถสร้างรายการอุปกรณ์ได้ (กรุณาตรวจสอบรหัสเครื่องหรือหมวดหมู่)';
-            }
+            /* PROMOTE_WO_STATUS_MSG_START */
+                $codeToUse = $customCode !== '' ? $customCode : trim((string)$woRow['title']);
+                $dupCheckAssetId = '';
+                if ($codeToUse !== '') {
+                    $normCode = function_exists('normalizeAssetKey')
+                        ? normalizeAssetKey($codeToUse)
+                        : preg_replace('/[\s\-_]+/u', '', mb_strtolower(trim($codeToUse), 'UTF-8'));
+                    $lowerCode = mb_strtolower(trim($codeToUse), 'UTF-8');
+                    $woBranchVal = trim((string)($woRow['branch_id'] ?? ''));
+                    if ($woBranchVal !== '') {
+                        $stDup = $pdo->prepare("
+                            SELECT id
+                            FROM assets
+                            WHERE organization_id = :org_id
+                              AND branch_id = :branch_id
+                              AND deleted_at IS NULL
+                              AND (
+                                  LOWER(REPLACE(REPLACE(REPLACE(TRIM(asset_code), ' ', ''), '-', ''), '_', '')) = :norm_key
+                                  OR LOWER(TRIM(name)) = :asset_name
+                              )
+                            ORDER BY created_at ASC
+                            LIMIT 1
+                        ");
+                        $stDup->execute([
+                            ':org_id'     => (string)$woRow['organization_id'],
+                            ':branch_id'  => $woBranchVal,
+                            ':norm_key'   => $normCode,
+                            ':asset_name' => $lowerCode,
+                        ]);
+                        $dupId = $stDup->fetchColumn();
+                        if ($dupId !== false && $dupId !== null) {
+                            $dupCheckAssetId = (string)$dupId;
+                        }
+                    }
+                }
+                $newAssetId = findOrCreateAssetFromWorkOrder(
+                    $pdo,
+                    [
+                        'save_machine_to_registry' => '1',
+                        'asset_code'               => $codeToUse,
+                        'serial_number'            => $codeToUse,
+                        'title'                    => (string)$woRow['title'],
+                        'description'              => (string)($woRow['description'] ?? ''),
+                    ],
+                    (string)$woRow['organization_id'],
+                    (string)$woRow['branch_id'],
+                    (isset($woRow['location_id']) && trim((string)$woRow['location_id']) !== '') ? (string)$woRow['location_id'] : null,
+                    (string)($woRow['service_domain'] ?? 'general'),
+                    (string)$woRow['wo_number']
+                );
+                if ($newAssetId !== null && $newAssetId !== '') {
+                    $updWo = $pdo->prepare("UPDATE work_orders SET asset_id = :aid, updated_at = NOW() WHERE id = :id");
+                    $updWo->execute([':aid' => $newAssetId, ':id' => $woRow['id']]);
+                    if ($dupCheckAssetId !== '' && (string)$newAssetId === $dupCheckAssetId) {
+                        $_SESSION['flash_success'] = 'พบข้อมูลซ้ำในทะเบียนอุปกรณ์เดิม (' . $codeToUse . ') — ผูกกับใบแจ้งซ่อม ' . (string)$woRow['wo_number'] . ' เรียบร้อยแล้ว (ไม่ได้สร้างรายการซ้ำ)';
+                    } else {
+                        $_SESSION['flash_success'] = 'เพิ่มเข้าทะเบียนอุปกรณ์ใหม่ (' . $codeToUse . ') และผูกกับ ' . (string)$woRow['wo_number'] . ' เรียบร้อยแล้ว';
+                    }
+                } else {
+                    $_SESSION['flash_error'] = 'ไม่สามารถสร้างรายการอุปกรณ์ได้ (กรุณาตรวจสอบรหัสเครื่องหรือหมวดหมู่)';
+                }
+/* PROMOTE_WO_STATUS_MSG_END */
         }
     }
     header('Location: work_orders.php');
