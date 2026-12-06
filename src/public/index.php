@@ -498,7 +498,7 @@ try {
     <div class="col-12 col-lg-6">
       <div class="card exec-kpi-card h-100">
         <div class="card-header bg-white fw-bold py-3">
-          <i class="fa-solid fa-layer-group text-primary me-1"></i> สรุปตามสายงานซ่อมบำรุง
+          <i class="fa-solid fa-layer-group text-primary me-1"></i> ภาพรวมสายงานซ่อมบำรุง (ดูรายละเอียดที่ใบแจ้งซ่อม)
         </div>
         <div class="card-body">
           <?php if (empty($execSummary['by_domain'])): ?>

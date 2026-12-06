@@ -102,7 +102,7 @@ if (strtoupper((string) ($_SERVER['REQUEST_METHOD'] ?? 'GET')) === 'POST' && ($_
                 ':etype' => $eventType,
                 ':title' => $title,
                 ':descr' => $desc !== '' ? $desc : null,
-                ':prio' => in_array($priority, ['low', 'normal', 'high', 'urgent'], true) ? $priority : 'normal',
+                ':prio' => in_array($priority, ['low', 'normal', 'high', 'critical'], true) ? $priority : 'normal',
                 ':starts_at' => str_replace('T', ' ', $startsAt),
                 ':ends_at' => $endsAt !== '' ? str_replace('T', ' ', $endsAt) : null,
                 ':by_user' => (string) ($_SESSION['user_name'] ?? $_SESSION['username'] ?? 'executive'),
@@ -219,7 +219,8 @@ $eventsByDay = [];
 
 foreach ($events as $ev) {
     $st = strtolower((string) ($ev['status'] ?? ''));
-    if ($st === 'overdue' || strtolower((string) ($ev['priority'] ?? '')) === 'urgent') {
+    $prio = strtolower((string) ($ev['priority'] ?? ''));
+    if (!in_array($st, ['completed', 'closed', 'cancelled'], true) && ($st === 'overdue' || in_array($prio, ['high', 'critical'], true))) {
         $overdueCount++;
     }
     if (in_array($st, ['completed', 'closed'], true)) {
@@ -315,7 +316,21 @@ function badgeClassByStatus(string $st): string {
       <h4 class="mb-0">ปฏิทินงานส่วนกลางสำหรับผู้บริหาร</h4>
       <small class="text-muted">ช่วง <?= htmlspecialchars(substr($rangeStart, 0, 10)) ?> ถึง <?= htmlspecialchars(substr($rangeEnd, 0, 10)) ?></small>
     </div>
-    <a href="work_orders.php" class="btn btn-outline-primary btn-sm">ไปหน้าใบแจ้งซ่อม</a>
+    <?php
+$calExportQs = http_build_query(array_filter([
+    'view'      => $viewMode,
+    'date'      => $refDate,
+    'branch_id' => $branchFilter,
+    'category'  => $categoryFilter,
+    'status'    => $statusFilter,
+    'q'         => $searchQuery,
+], static fn($v): bool => $v !== ''));
+$calPrintUrl = 'export_report.php?scope=calendar&format=print' . ($calExportQs !== '' ? '&' . $calExportQs : '');
+$calCsvUrl   = 'export_report.php?scope=calendar&format=csv' . ($calExportQs !== '' ? '&' . $calExportQs : '');
+?>
+      <a href="<?= htmlspecialchars($calPrintUrl, ENT_QUOTES, 'UTF-8') ?>" target="_blank" class="btn btn-outline-dark btn-sm">พิมพ์รายงาน</a>
+      <a href="<?= htmlspecialchars($calCsvUrl, ENT_QUOTES, 'UTF-8') ?>" class="btn btn-outline-success btn-sm">ออก CSV</a>
+      <a href="work_orders.php" class="btn btn-outline-primary btn-sm">ไปหน้าใบแจ้งซ่อม</a>
   </div>
 
 <!-- CAL_EXEC_SHORTCUTS_START -->

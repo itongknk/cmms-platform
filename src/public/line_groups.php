@@ -19,6 +19,13 @@ $flash = null;
 $generatedCode = null;
 $generatedMeta = null;
 
+$woTypeLabels = [
+    'all'        => 'ทุกประเภทงาน (All)',
+    'corrective' => 'ซ่อมแก้ไข / แจ้งซ่อม (Corrective)',
+    'preventive' => 'บำรุงรักษาตามรอบ (Preventive)',
+    'inspection' => 'ตรวจเช็ก / ประเมินสภาพ (Inspection)',
+    'request'    => 'คำร้องทั่วไป / ติดตั้ง (Request)',
+];
 $domainLabels = [
     'all'       => 'ทุกสายงาน (รับแจ้งเตือนทั้งหมด)',
     'it'        => 'IT & ระบบ POS',

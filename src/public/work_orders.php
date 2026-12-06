@@ -13,7 +13,22 @@ require_login();
 $user = current_user();
 $orgId = (string) ($user['organization_id'] ?? '');
 $userId = (string) ($user['id'] ?? '');
-$actorName = (string) ($user['full_name'] ?? $user['username'] ?? 'ผู้ใช้งาน');
+$rawActorName = (string) ($user['full_name'] ?? $user['username'] ?? 'ผู้ใช้งาน');
+if ($userId !== '' && ($rawActorName === '' || strpos($rawActorName, '???') !== false)) {
+    try {
+        $nameStmt = db()->prepare('SELECT COALESCE(NULLIF(TRIM(full_name), \'\'), username) FROM users WHERE id = :id LIMIT 1');
+        $nameStmt->execute([':id' => $userId]);
+        $dbName = $nameStmt->fetchColumn();
+        if (is_string($dbName) && trim($dbName) !== '') {
+            $rawActorName = trim($dbName);
+        }
+    } catch (Throwable $e) {
+    }
+}
+if (function_exists('mb_check_encoding') && !mb_check_encoding($rawActorName, 'UTF-8') && function_exists('mb_convert_encoding')) {
+    $rawActorName = (string) @mb_convert_encoding($rawActorName, 'UTF-8', 'UTF-8, ISO-8859-1, Windows-874, TIS-620');
+}
+$actorName = $rawActorName !== '' ? $rawActorName : 'ผู้ใช้งาน';
 
 $domainOptions = [
     'it'        => 'IT (ไอที/POS/ระบบ)',
@@ -141,28 +156,92 @@ if (!empty($_SESSION['wo_flash']) && is_array($_SESSION['wo_flash'])) {
 
 $hasAllBranches = !empty($user['has_all_branches']);
 $allowedBranchIds = array_values(array_filter(array_map('strval', (array) ($user['branch_ids'] ?? []))));
+$woRoleCodes = array_map(
+    static fn($r): string => strtolower(trim((string) $r)),
+    (array) ($user['role_codes'] ?? [])
+);
+$woPerms = array_map(
+    static fn($p): string => strtolower(trim((string) $p)),
+    (array) ($user['permissions'] ?? [])
+);
+$hasWoPerm = static function (string $perm) use ($woPerms): bool {
+    $needle = strtolower(trim($perm));
+    if (in_array($needle, $woPerms, true)) {
+        return true;
+    }
+    return function_exists('has_permission') && (bool) has_permission($perm);
+};
+$canUpdateWorkOrder =
+    $hasWoPerm('work_orders.execute')
+    || $hasWoPerm('work_orders.assign')
+    || $hasWoPerm('work_orders.approve')
+    || $hasWoPerm('work_orders.close')
+    || (bool) array_intersect($woRoleCodes, [
+        'system_admin',
+        'central_maint_mgr',
+        'regional_manager',
+        'branch_manager',
+        'department_head',
+        'it_technician',
+        'general_technician',
+    ]);
+$isExecReadOnly = (bool) array_intersect($woRoleCodes, [
+    'executive',
+    'exec',
+    'director',
+    'ceo',
+    'gm',
+    'general_manager',
+    'vp',
+]) && !array_intersect($woRoleCodes, [
+    'system_admin',
+    'it_technician',
+    'general_technician',
+]);
+function can_edit_work_order_row(
+    array $woRow,
+    bool $canUpdateWorkOrder,
+    bool $hasAllBranches,
+    array $allowedBranchIds
+): bool {
+    if (!$canUpdateWorkOrder) {
+        return false;
+    }
+    if ($hasAllBranches) {
+        return true;
+    }
+    $woBranchId = trim((string) ($woRow['branch_id'] ?? ''));
+    return $woBranchId !== '' && in_array($woBranchId, $allowedBranchIds, true);
+}
+    $params = ['org' => $orgId];
+$placeholders = [];
+if (!empty($allowedBranchIds) && is_array($allowedBranchIds)) {
+    foreach (array_values($allowedBranchIds) as $idx => $bid) {
+        $bidStr = trim((string) $bid);
+        if ($bidStr === '') {
+            continue;
+        }
+        $key = ':b' . $idx;
+        $placeholders[] = $key;
+        $params[$key] = $bidStr;
+    }
+}
 
-if ($hasAllBranches || !$allowedBranchIds) {
+if ($hasAllBranches) {
     $bStmt = $pdo->prepare(
         'SELECT id, code, name FROM branches WHERE organization_id = :org AND deleted_at IS NULL ORDER BY code ASC'
     );
     $bStmt->execute(['org' => $orgId]);
     $branches = $bStmt->fetchAll();
-} else {
-    $placeholders = [];
-    $params = ['org' => $orgId];
-    foreach ($allowedBranchIds as $idx => $bid) {
-        $key = ':b' . $idx;
-        $placeholders[] = $key;
-        $params[$key] = $bid;
-    }
+} elseif (!empty($placeholders)) {
     $bStmt = $pdo->prepare(
         'SELECT id, code, name FROM branches WHERE organization_id = :org AND deleted_at IS NULL AND id IN (' . implode(',', $placeholders) . ') ORDER BY code ASC'
     );
     $bStmt->execute($params);
     $branches = $bStmt->fetchAll();
+} else {
+    $branches = [];
 }
-
 $branchMap = [];
 foreach ($branches as $b) {
     $branchMap[(string) $b['id']] = (string) $b['code'] . ' - ' . (string) $b['name'];
@@ -277,7 +356,56 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
             $woNumber = 'WO-' . date('Ymd') . '-' . strtoupper(bin2hex(random_bytes(2)));
 
-            $pdo->beginTransaction();
+            /* USER_MACHINE_REGISTRY_LOGIC_START */
+$saveToRegistry = !empty($_POST['save_machine_to_registry']) && (string) $_POST['save_machine_to_registry'] === '1';
+if ($saveToRegistry && ($assetId === null || $assetId === '') && $manualMachineInfo !== '' && isset($pdo) && $pdo instanceof PDO) {
+    $normCode = strtoupper(preg_replace('/\s+/', '', $manualMachineInfo));
+    $orgVal = isset($orgId) ? $orgId : ($_SESSION['cmms_user']['organization_id'] ?? null);
+    $brVal  = isset($branchId) ? $branchId : ($_POST['branch_id'] ?? null);
+    $domVal = isset($serviceDomain) ? strtolower((string) $serviceDomain) : strtolower((string) ($_POST['service_domain'] ?? 'it'));
+
+    if ($orgVal !== null && $orgVal !== '' && $normCode !== '' && function_exists('table_exists_wo') && table_exists_wo($pdo, 'assets')) {
+        $stA = $pdo->prepare("SELECT id FROM assets WHERE organization_id = :org AND UPPER(asset_code) = UPPER(:code) AND deleted_at IS NULL LIMIT 1");
+        $stA->execute(['org' => $orgVal, 'code' => $normCode]);
+        $foundAid = $stA->fetchColumn();
+        if ($foundAid) {
+            $assetId = (string) $foundAid;
+        } elseif ($brVal !== null && $brVal !== '') {
+            $stLoc = $pdo->prepare("SELECT id FROM locations WHERE branch_id = :br AND deleted_at IS NULL ORDER BY created_at ASC LIMIT 1");
+            $stLoc->execute(['br' => $brVal]);
+            $locId = $stLoc->fetchColumn();
+
+            $catCode = in_array($domVal, ['it', 'facility', 'machinery'], true) ? strtoupper(substr($domVal, 0, 3)) . '-01' : 'GEN-01';
+            $stCat = $pdo->prepare("SELECT id FROM asset_categories WHERE organization_id = :org AND CODE = :ccode AND deleted_at IS NULL LIMIT 1");
+            $stCat->execute(['org' => $orgVal, 'ccode' => $catCode]);
+            $catId = $stCat->fetchColumn();
+            if (!$catId) {
+                $catId = $pdo->query("SELECT id FROM asset_categories WHERE deleted_at IS NULL ORDER BY created_at ASC LIMIT 1")->fetchColumn();
+            }
+
+            if ($locId && $catId) {
+                $locRaw = trim((string) ($_POST['location_detail'] ?? $_POST['manual_location'] ?? ''));
+                $notesText = $locRaw !== '' ? 'Location: ' . $locRaw : 'Created from work order';
+                $insA = $pdo->prepare("INSERT INTO assets (organization_id, branch_id, location_id, category_id, asset_code, name, notes, status) VALUES (:org, :br, :loc, :cat, :code, :name, :notes, 'active') RETURNING id");
+                $insA->execute([
+                    'org'   => $orgVal,
+                    'br'    => $brVal,
+                    'loc'   => $locId,
+                    'cat'   => $catId,
+                    'code'  => $normCode,
+                    'name'  => $manualMachineInfo,
+                    'notes' => $notesText,
+                ]);
+                $newAid = $insA->fetchColumn();
+                if ($newAid) {
+                    $assetId = (string) $newAid;
+                }
+            }
+        }
+    }
+}
+/* USER_MACHINE_REGISTRY_LOGIC_END */
+$pdo->beginTransaction();
 
             $insSql = 'INSERT INTO work_orders (
                 organization_id, branch_id, requester_user_id, asset_id, vehicle_id,
@@ -357,6 +485,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 . "ผู้แจ้ง: {$actorName}";
 
             $pushResults = notify_work_order_to_line_groups($orgId, $branchId, $serviceDomain, $lineText);
+        if (function_exists('notify_assignee_users_by_domain_branch')) {
+            notify_assignee_users_by_domain_branch($orgId, $branchId, $serviceDomain, $lineText, $userId !== '' ? [$userId] : []);
+        }
             $sentOk = count(array_filter($pushResults, static fn(array $r): bool => !empty($r['ok'])));
             $sentTotal = count($pushResults);
 
@@ -394,7 +525,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             }
 
             $curStmt = $pdo->prepare(
-                'SELECT id, wo_number, requester_user_id, branch_id, service_domain, title, status FROM work_orders WHERE id = :id AND organization_id = :org AND deleted_at IS NULL'
+                'SELECT id, wo_number, requester_user_id, branch_id, service_domain, wo_type, title, status FROM work_orders WHERE id = :id AND organization_id = :org AND deleted_at IS NULL'
             );
             $curStmt->execute(['id' => $woId, 'org' => $orgId]);
             $woRow = $curStmt->fetch();
@@ -441,6 +572,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 . "สถานะ: {$statusLabel}\n"
                 . "ผู้ดำเนินการ: {$actorName}";
             notify_work_order_to_line_groups($orgId, (string) $woRow['branch_id'], (string) $woRow['service_domain'], $statusMsg);
+            if (function_exists('notify_assignee_users_by_domain_branch')) {
+                $skipIds = array_values(array_filter([$requesterUid, $userId], static fn($v) => is_string($v) && $v !== ''));
+                notify_assignee_users_by_domain_branch($orgId, (string) $woRow['branch_id'], (string) $woRow['service_domain'], $statusMsg, $skipIds);
+            }
 
             $requesterUid = (string) ($woRow['requester_user_id'] ?? '');
             if ($requesterUid !== '' && function_exists('notify_user_by_id_line')) {
@@ -652,6 +787,7 @@ foreach ($workOrders as $rowItem) {
   </style>
 </head>
 <body class="bg-light">
+
 <!-- WO_UX_START -->
 <div id="wo-mobile-ux-bar" class="d-lg-none d-flex gap-2 my-2 px-2 py-2 bg-white border-bottom sticky-top" style="z-index:1030;">
   <button type="button" class="btn btn-outline-primary btn-sm flex-fill fw-semibold" id="btnWoTabCreate" onclick="window.woSwitchMobileSection&&window.woSwitchMobileSection('create')">แจ้งซ่อมใหม่</button>
@@ -758,8 +894,8 @@ foreach ($workOrders as $rowItem) {
             <div class="col-12 col-md-3">
               <label class="form-label fw-semibold">สายงาน *</label>
               <select name="service_domain" id="serviceDomain" class="form-select" required>
-                <?php foreach ($domainOptions as $k => $v): ?>
-                  <option value="<?= h($k) ?>"><?= h($v) ?></option>
+                                    <?php $preDomain = strtolower(trim((string) ($_GET['service_domain'] ?? ''))); if (!isset($domainOptions[$preDomain])) { $preDomain = ''; } foreach ($domainOptions as $k => $v): ?>
+                                        <option value="<?= h($k) ?>"<?= $preDomain === $k ? ' selected' : '' ?>><?= h($v) ?></option>
                 <?php endforeach; ?>
               </select>
             </div>
@@ -767,8 +903,8 @@ foreach ($workOrders as $rowItem) {
             <div class="col-12 col-md-2">
               <label class="form-label fw-semibold">ความเร่งด่วน *</label>
               <select name="priority" class="form-select" required>
-                <?php foreach ($priorityOptions as $k => $v): ?>
-                  <option value="<?= h($k) ?>" <?= $k === 'normal' ? 'selected' : '' ?>><?= h($v) ?></option>
+                                    <?php $prePriority = strtolower(trim((string) ($_GET['priority'] ?? ''))); if (!isset($priorityOptions[$prePriority])) { $prePriority = 'normal'; } foreach ($priorityOptions as $k => $v): ?>
+                                        <option value="<?= h($k) ?>"<?= $prePriority === $k ? ' selected' : '' ?>><?= h($v) ?></option>
                 <?php endforeach; ?>
               </select>
             </div>
@@ -815,7 +951,10 @@ foreach ($workOrders as $rowItem) {
             </div>
           </div>
 
-          <div class="mb-3">
+          <!-- USER_MACHINE_REGISTRY_UI_START -->
+<div class="border border-primary-subtle bg-primary-subtle bg-opacity-25 rounded-2 px-3 py-2 mb-3"><div class="form-check mb-0"><input class="form-check-input border-primary" type="checkbox" name="save_machine_to_registry" value="1" id="saveMachineToRegistry"><label class="form-check-label small fw-semibold text-primary-emphasis" for="saveMachineToRegistry">บันทึกอุปกรณ์ที่ไม่มีในระบบลงทะเบียนอัตโนมัติ</label></div></div>
+<!-- USER_MACHINE_REGISTRY_UI_END -->
+<div class="mb-3">
             <label class="form-label fw-semibold">รายละเอียดเพิ่มเติม</label>
             <textarea name="description" rows="2" class="form-control" placeholder="อาการเสียที่พบ ข้อความ Error หรือเวลาที่เริ่มเกิดปัญหา"></textarea>
           </div>
@@ -908,7 +1047,202 @@ foreach ($workOrders as $rowItem) {
         </form>
       </div>
 
-      <!-- WO_STATUS_TRACK_START -->
+      <!-- WO_EXEC_SUMMARY_START -->
+<?php
+$execRoleCodes = ['executive', 'exec', 'director', 'ceo', 'gm', 'general_manager', 'vp', 'central_maint_mgr', 'regional_manager', 'branch_manager', 'department_head', 'system_admin'];
+$isExecutiveView = (bool) array_intersect($woRoleCodes, $execRoleCodes) || !$canUpdateWorkOrder;
+if ($isExecutiveView):
+    $execTotalCount = count($workOrders);
+    $execPendingCount = (int) ($statusCounts['pending'] ?? 0);
+    $execDoneCount = (int) (($statusCounts['completed'] ?? 0) + ($statusCounts['closed'] ?? 0));
+    $execTotalCost = 0.0;
+    $execBranchSummary = [];
+
+    foreach ($execWoRowLoopList = $workOrders as $execWoRow) {
+        $rowCost = (isset($execWoRow['total_cost']) && is_numeric($execWoRow['total_cost'])) ? (float) $execWoRow['total_cost'] : 0.0;
+        $execTotalCost += $rowCost;
+
+        $bId = trim((string) ($execWoRow['branch_id'] ?? ''));
+        $bKey = $bId !== '' ? $bId : '_unassigned_';
+        if (!isset($execBranchSummary[$bKey])) {
+            $bLabel = $bId !== ''
+                ? is_array($branchMap[$bId] ?? null) ? (string) ($branchMap[$bId]['name'] ?? $branchMap[$bId]['branch_name'] ?? ('สาขา ' . substr($bId, 0, 8))) : (string) ($branchMap[$bId] ?? $branchOptions[$bId] ?? ('สาขา ' . substr($bId, 0, 8)))
+                : 'ไม่ระบุสาขา';
+            $execBranchSummary[$bKey] = [
+                'branch_id' => $bId,
+                'label'     => $bLabel,
+                'count'     => 0,
+                'active'    => 0,
+                'cost'      => 0.0,
+            ];
+        }
+        $execBranchSummary[$bKey]['count']++;
+        $execBranchSummary[$bKey]['cost'] += $rowCost;
+        $stNorm = strtolower(trim((string) ($execWoRow['status'] ?? 'submitted')));
+        if (in_array($stNorm, $activeStatuses, true)) {
+            $execBranchSummary[$bKey]['active']++;
+        }
+    }
+
+    usort($execBranchSummary, static function (array $a, array $b): int {
+        return ($b['cost'] <=> $a['cost']) ?: ($b['count'] <=> $a['count']);
+    });
+    $execTopBranches = array_slice($execBranchSummary, 0, 5);
+    $execAvgCost = $execTotalCount > 0 ? ($execTotalCost / $execTotalCount) : 0.0;
+
+    $donutSegments = [
+        ['key' => 'submitted',   'label' => $statusOptions['submitted'] ?? 'รอรับเรื่อง',    'count' => (int) ($statusCounts['submitted'] ?? 0),   'color' => '#f59e0b'],
+        ['key' => 'assigned',    'label' => $statusOptions['assigned'] ?? 'มอบหมายแล้ว',      'count' => (int) ($statusCounts['assigned'] ?? 0),    'color' => '#3b82f6'],
+        ['key' => 'in_progress', 'label' => $statusOptions['in_progress'] ?? 'กำลังดำเนินการ', 'count' => (int) ($statusCounts['in_progress'] ?? 0), 'color' => '#0ea5e9'],
+        ['key' => 'on_hold',     'label' => $statusOptions['on_hold'] ?? 'รออะไหล่/พักงาน',  'count' => (int) ($statusCounts['on_hold'] ?? 0),     'color' => '#64748b'],
+        ['key' => 'completed',   'label' => $statusOptions['completed'] ?? 'เสร็จสิ้น',       'count' => (int) ($statusCounts['completed'] ?? 0),   'color' => '#10b981'],
+        ['key' => 'closed',      'label' => $statusOptions['closed'] ?? 'ปิดงาน',            'count' => (int) ($statusCounts['closed'] ?? 0),      'color' => '#059669'],
+        ['key' => 'cancelled',   'label' => $statusOptions['cancelled'] ?? 'ยกเลิก',          'count' => (int) ($statusCounts['cancelled'] ?? 0),   'color' => '#ef4444'],
+    ];
+    $donutRadius = 42;
+    $donutCircumference = 2 * M_PI * $donutRadius;
+    $donutOffset = 0.0;
+    $execBaseParams = $_GET;
+    unset($execBaseParams['status'], $execBaseParams['view_mode']);
+?>
+<div class="p-3 bg-white border-bottom" id="execSummaryPanel">
+    <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+        <div>
+            <span class="badge text-bg-dark me-2">Executive Summary</span>
+            <span class="fw-semibold">สรุปภาพรวมใบแจ้งซ่อมสำหรับผู้บริหาร</span>
+        </div>
+        <div class="small text-muted">
+            ขอบเขต: <?= $hasAllBranches ? 'ทุกสาขาที่เข้าถึงได้' : 'สาขาที่ได้รับสิทธิ์ (' . count($allowedBranchIds) . ' สาขา)' ?>
+        </div>
+    </div>
+
+    <div class="row g-3 align-items-stretch">
+        <div class="col-12 col-xl-5">
+            <div class="d-flex flex-wrap align-items-center gap-3 p-2 rounded border bg-light-subtle h-100">
+                <div class="position-relative d-inline-flex align-items-center justify-content-center" style="width:116px;height:116px;flex:0 0 116px;">
+                    <svg width="116" height="116" viewBox="0 0 116 116" aria-label="กราฟสัดส่วนสถานะใบแจ้งซ่อม">
+                        <circle cx="58" cy="58" r="<?= $donutRadius ?>" fill="none" stroke="#e2e8f0" stroke-width="14"></circle>
+                        <?php if ($execTotalCount > 0): ?>
+                            <?php foreach ($donutSegments as $seg): ?>
+                                <?php if ($seg['count'] <= 0) continue; ?>
+                                <?php $segLen = ($seg['count'] / $execTotalCount) * $donutCircumference; ?>
+                                <circle
+                                    cx="58"
+                                    cy="58"
+                                    r="<?= $donutRadius ?>"
+                                    fill="none"
+                                    stroke="<?= h($seg['color']) ?>"
+                                    stroke-width="14"
+                                    stroke-dasharray="<?= number_format($segLen, 2, '.', '') ?> <?= number_format($donutCircumference, 2, '.', '') ?>"
+                                    stroke-dashoffset="<?= number_format(-$donutOffset, 2, '.', '') ?>"
+                                    transform="rotate(-90 58 58)">
+                                </circle>
+                                <?php $donutOffset += $segLen; ?>
+                            <?php endforeach; ?>
+                        <?php endif; ?>
+                    </svg>
+                    <div class="position-absolute text-center lh-sm">
+                        <div class="fw-bold fs-6"><?= number_format($execTotalCount) ?></div>
+                        <div class="text-muted" style="font-size:0.7rem;">รายการ</div>
+                    </div>
+                </div>
+
+                <div class="flex-grow-1">
+                    <div class="small fw-semibold mb-1">สัดส่วนตามสถานะ (คลิกเพื่อกรอง)</div>
+                    <div class="d-flex flex-wrap gap-1">
+                        <?php foreach ($donutSegments as $seg): ?>
+                            <?php
+                                $segHref = '?' . http_build_query(array_merge($execBaseParams, ['status' => $seg['key']]));
+                                $isSelectedSeg = ($filterStatus === $seg['key']);
+                            ?>
+                            <a href="<?= h($segHref) ?>" class="badge rounded-pill text-decoration-none d-inline-flex align-items-center gap-1 <?= $isSelectedSeg ? 'text-bg-dark' : 'bg-light text-dark border' ?>">
+                                <span style="width:8px;height:8px;border-radius:50%;background:<?= h($seg['color']) ?>;display:inline-block;"></span>
+                                <span><?= h($seg['label']) ?></span>
+                                <strong><?= (int) $seg['count'] ?></strong>
+                            </a>
+                        <?php endforeach; ?>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <div class="col-12 col-xl-7">
+            <div class="row g-2 mb-2">
+                <div class="col-6 col-sm-3">
+                    <div class="p-2 rounded border h-100">
+                        <div class="small text-muted">ทั้งหมด</div>
+                        <div class="fs-5 fw-bold"><?= number_format($execTotalCount) ?></div>
+                    </div>
+                </div>
+                <div class="col-6 col-sm-3">
+                    <div class="p-2 rounded border h-100">
+                        <div class="small text-muted">ค้าง/กำลังทำ</div>
+                        <div class="fs-5 fw-bold text-warning-emphasis"><?= number_format($execPendingCount) ?></div>
+                    </div>
+                </div>
+                <div class="col-6 col-sm-3">
+                    <div class="p-2 rounded border h-100">
+                        <div class="small text-muted">เสร็จ/ปิดงาน</div>
+                        <div class="fs-5 fw-bold text-success"><?= number_format($execDoneCount) ?></div>
+                    </div>
+                </div>
+                <div class="col-6 col-sm-3">
+                    <div class="p-2 rounded border h-100">
+                        <div class="small text-muted">ยอดรวม / เฉลี่ย</div>
+                        <div class="fs-6 fw-bold text-primary"><?= number_format($execTotalCost, 2) ?> ฿</div>
+                        <div class="text-muted" style="font-size:0.72rem;">เฉลี่ย <?= number_format($execAvgCost, 2) ?> ฿/ใบ</div>
+                    </div>
+                </div>
+            </div>
+
+            <div class="p-2 rounded border bg-light-subtle">
+                <div class="d-flex justify-content-between align-items-center mb-1">
+                    <span class="small fw-semibold">สรุปตามสาขา (เรียงตามยอดค่าใช้จ่ายสูงสุด 5 อันดับแรก)</span>
+                    <span class="small text-muted"><?= count($execBranchSummary) ?> สาขา</span>
+                </div>
+                <?php if (!$execTopBranches): ?>
+                    <div class="small text-muted">ไม่มีข้อมูลใบแจ้งซ่อมในช่วง/ขอบเขตที่เลือก</div>
+                <?php else: ?>
+                    <div class="table-responsive">
+                        <table class="table table-sm table-borderless align-middle mb-0 small">
+                            <thead>
+                                <tr class="text-muted border-bottom">
+                                    <th>สาขา</th>
+                                    <th class="text-end">ใบงาน</th>
+                                    <th class="text-end">ค้างทำ</th>
+                                    <th class="text-end">ค่าใช้จ่าย</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                <?php foreach ($execTopBranches as $bRow): ?>
+                                    <?php
+                                        $bHref = '?' . http_build_query(array_merge($_GET, ['branch_id' => $bRow['branch_id']]));
+                                        $isCurBranch = ($bRow['branch_id'] !== '' && $filterBranchId === $bRow['branch_id']);
+                                    ?>
+                                    <tr class="<?= $isCurBranch ? 'table-active fw-semibold' : '' ?>">
+                                        <td>
+                                            <?php if ($bRow['branch_id'] !== ''): ?>
+                                                <a href="<?= h($bHref) ?>" class="text-decoration-none"><?= h($bRow['label']) ?></a>
+                                            <?php else: ?>
+                                                <span><?= h($bRow['label']) ?></span>
+                                            <?php endif; ?>
+                                        </td>
+                                        <td class="text-end"><?= (int) $bRow['count'] ?></td>
+                                        <td class="text-end text-warning-emphasis"><?= (int) $bRow['active'] ?></td>
+                                        <td class="text-end"><?= number_format((float) $bRow['cost'], 2) ?> ฿</td>
+                                    </tr>
+                                <?php endforeach; ?>
+                            </tbody>
+                        </table>
+                    </div>
+                <?php endif; ?>
+            </div>
+        </div>
+    </div>
+</div>
+<?php endif; ?>
+<!-- WO_EXEC_SUMMARY_END -->
+<!-- WO_STATUS_TRACK_START -->
 <?php
 $totalAllWo = max(1, count($workOrders));
 $pctPending = (int) round(($statusCounts['pending'] / $totalAllWo) * 100);
@@ -924,6 +1258,7 @@ $pctDone = (int) round((($statusCounts['completed'] + $statusCounts['closed']) /
       <a href="?status=in_progress" class="badge rounded-pill text-decoration-none wo-track-chip <?= $filterStatus === 'in_progress' ? 'bg-primary' : 'bg-primary-subtle text-dark border' ?>">กำลังซ่อม (<?= (int) $statusCounts['in_progress'] ?>)</a>
       <a href="?status=on_hold" class="badge rounded-pill text-decoration-none wo-track-chip <?= $filterStatus === 'on_hold' ? 'bg-secondary' : 'bg-secondary-subtle text-dark border' ?>">รออะไหล่ (<?= (int) $statusCounts['on_hold'] ?>)</a>
       <a href="?view_mode=done" class="badge rounded-pill text-decoration-none wo-track-chip <?= $viewMode === 'done' ? 'bg-success' : 'bg-success-subtle text-dark border' ?>">เสร็จ/ปิดงาน (<?= (int) ($statusCounts['completed'] + $statusCounts['closed']) ?>)</a>
+                <a href="?status=cancelled" class="badge rounded-pill text-decoration-none wo-track-chip <?= $filterStatus === 'cancelled' ? 'bg-danger text-white' : 'bg-danger-subtle text-dark border' ?>">ยกเลิก (<?= (int) ($statusCounts['cancelled'] ?? 0) ?>)</a>
       <a href="?view_mode=all" class="badge rounded-pill text-decoration-none wo-track-chip <?= $viewMode === 'all' && $filterStatus === '' ? 'bg-dark' : 'bg-white text-dark border' ?>">ทั้งหมด (<?= count($workOrders) ?>)</a>
     </div>
     <div class="small text-muted">
@@ -1000,6 +1335,14 @@ $pctDone = (int) round((($statusCounts['completed'] + $statusCounts['closed']) /
                 </select>
                 <button type="submit" class="btn btn-sm btn-outline-primary flex-shrink-0">บันทึก</button>
               </form>
+                        <div class="row g-1 mt-1">
+                            <div class="col-5">
+                                <input type="number" step="0.01" min="0" name="total_cost" form="statusForm_<?= h($wid) ?>" class="form-control form-control-sm" placeholder="ค่าซ่อม (บาท)">
+                            </div>
+                            <div class="col-7">
+                                <input type="text" name="repair_note" form="statusForm_<?= h($wid) ?>" class="form-control form-control-sm" placeholder="รายละเอียด/อะไหล่">
+                            </div>
+                        </div>
 
               <button
                 type="button"
@@ -1078,7 +1421,8 @@ $pctDone = (int) round((($statusCounts['completed'] + $statusCounts['closed']) /
                   </td>
                   <td><span class="badge bg-primary"><?= h($statusOptions[$stKey] ?? $stKey) ?></span></td>
                   <td>
-                    <form method="post" action="/work_orders.php<?= $returnFilterQuery ? '?' . h(http_build_query($returnFilterQuery)) : '' ?>" class="d-flex gap-1 status-update-form">
+<?php if (!$isExecReadOnly && can_edit_work_order_row($wo, $canUpdateWorkOrder, $hasAllBranches, $allowedBranchIds)): ?>
+                    <form method="post" action="/work_orders.php<?= $returnFilterQuery ? '?' . h(http_build_query($returnFilterQuery)) : '' ?>" id="statusForm_<?= h($wid) ?>" class="d-flex gap-1 status-update-form">
                       <input type="hidden" name="csrf_token" value="<?= h(csrf_token()) ?>">
                       <input type="hidden" name="action" value="update_status">
                       <input type="hidden" name="wo_id" value="<?= h($wid) ?>">
@@ -1089,6 +1433,17 @@ $pctDone = (int) round((($statusCounts['completed'] + $statusCounts['closed']) /
                       </select>
                       <button type="submit" class="btn btn-sm btn-outline-primary">บันทึก</button>
                     </form>
+                        <div class="row g-1 mt-1">
+                            <div class="col-5">
+                                <input type="number" step="0.01" min="0" name="total_cost" form="statusForm_<?= h($wid) ?>" class="form-control form-control-sm" placeholder="ค่าซ่อม (บาท)">
+                            </div>
+                            <div class="col-7">
+                                <input type="text" name="repair_note" form="statusForm_<?= h($wid) ?>" class="form-control form-control-sm" placeholder="รายละเอียด/อะไหล่">
+                            </div>
+                        </div>
+<?php else: ?>
+<div class="small text-muted">อ่านอย่างเดียว (เฉพาะสิทธิ์ดำเนินงาน/สาขาที่รับผิดชอบ)</div>
+<?php endif; ?>
                   </td>
                   <td>
                     <button
@@ -1099,7 +1454,7 @@ $pctDone = (int) round((($statusCounts['completed'] + $statusCounts['closed']) /
                       onclick='openWorkOrderModal(<?= json_encode($modalPayload, JSON_UNESCAPED_UNICODE | JSON_HEX_APOS | JSON_HEX_TAG) ?>)'
                     >
                       <i class="fa-regular fa-eye me-1"></i> เปิดดู
-                    </button>
+                    </button> <a href="print_work_order.php" data-print-wo-link target="_blank" class="btn btn-outline-secondary btn-sm">พิมพ์ใบซ่อม</a>
                   </td>
                 </tr>
               <?php endforeach; ?>
@@ -1305,5 +1660,19 @@ $pctDone = (int) round((($statusCounts['completed'] + $statusCounts['closed']) /
       });
     }
   </script>
+<script>
+/* WO_ROW_PRINT_PARAM */
+document.addEventListener('DOMContentLoaded', function () {
+  document.querySelectorAll('a[data-print-wo-link]').forEach(function (link) {
+    var row = link.closest('tr');
+    if (!row) return;
+    var text = (row.innerText || row.textContent || '');
+    var m = text.match(/\bWO-[A-Za-z0-9_-]+\b/);
+    if (m && m[0]) {
+      link.setAttribute('href', 'print_work_order.php?wo=' + encodeURIComponent(m[0]));
+    }
+  });
+});
+</script>
 </body>
 </html>

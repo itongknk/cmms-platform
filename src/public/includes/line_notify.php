@@ -106,25 +106,49 @@ function notify_work_order_to_line_groups(
     string $orgId,
     ?string $branchId,
     string $serviceDomain,
-    string $textMessage
+    string $textMessage,
+    ?string $woType = null
 ): array {
     $domain = strtolower(trim($serviceDomain)) ?: 'facility';
+    $normalizedWoType = strtolower(trim((string) ($woType ?? '')));
+    $hasWoType = ($normalizedWoType !== '' && $normalizedWoType !== 'all');
     $hasBranch = ($branchId !== null && trim($branchId) !== '');
+
+    $hasWoTypeCol = false;
+    try {
+        $colStmt = db()->prepare("SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'line_channels' AND column_name = 'wo_type' LIMIT 1");
+        $colStmt->execute();
+        $hasWoTypeCol = (bool) $colStmt->fetchColumn();
+    } catch (Throwable $e) {
+        $hasWoTypeCol = false;
+    }
+
+    $woTypeClause = '';
+    if ($hasWoTypeCol) {
+        $woTypeClause = "\n              AND (:has_wo_type = FALSE OR wo_type IS NULL OR wo_type = '' OR wo_type = 'all' OR LOWER(wo_type) = :wo_type)";
+    }
 
     $sql = 'SELECT DISTINCT line_target_id, channel_name
             FROM line_channels
             WHERE organization_id = :org_id
               AND is_active = TRUE
-              AND service_domain IN (:dom, \'all\')
+              AND service_domain IN (:dom, \'all\')'
+            . $woTypeClause . '
               AND (branch_id IS NULL OR (:has_branch = TRUE AND branch_id = :branch_id))';
 
-    $stmt = db()->prepare($sql);
-    $stmt->execute([
+    $params = [
         'org_id'     => $orgId,
         'dom'        => $domain,
         'has_branch' => $hasBranch ? 1 : 0,
         'branch_id'  => $hasBranch ? $branchId : null,
-    ]);
+    ];
+    if ($hasWoTypeCol) {
+        $params['has_wo_type'] = $hasWoType ? 1 : 0;
+        $params['wo_type'] = $normalizedWoType;
+    }
+
+    $stmt = db()->prepare($sql);
+    $stmt->execute($params);
     $targets = $stmt->fetchAll();
 
     $results = [];
@@ -272,4 +296,74 @@ function notify_admins_new_line_registration(
 ", $msgLines);
 
     return notify_work_order_to_line_groups($orgId, $branchId, 'all', $text);
+}
+
+
+function notify_assignee_users_by_domain_branch(
+    string $orgId,
+    ?string $branchId,
+    string $serviceDomain,
+    string $textMessage,
+    array $excludeUserIds = []
+): array {
+    $domain = strtolower(trim($serviceDomain));
+    $bId = $branchId !== null && trim($branchId) !== '' ? trim($branchId) : null;
+    $excluded = array_values(array_unique(array_filter(array_map('trim', $excludeUserIds), fn($v) => $v !== '')));
+
+    $results = [];
+    try {
+        $pdo = db();
+        $sql = "SELECT DISTINCT u.id, u.line_user_id
+                FROM users u
+                LEFT JOIN user_roles ur ON ur.user_id = u.id
+                LEFT JOIN roles r ON r.id = ur.role_id
+                LEFT JOIN user_branch_scopes ubs ON ubs.user_id = u.id
+                WHERE u.organization_id = :org_id
+                  AND u.deleted_at IS NULL
+                  AND COALESCE(LOWER(u.status), 'active') = 'active'
+                  AND u.line_user_id IS NOT NULL
+                  AND TRIM(u.line_user_id) <> ''
+                  AND (
+                      LOWER(COALESCE(r.code, '')) LIKE '%tech%'
+                      OR LOWER(COALESCE(r.code, '')) LIKE '%engineer%'
+                      OR LOWER(COALESCE(r.code, '')) LIKE '%admin%'
+                      OR LOWER(COALESCE(r.code, '')) LIKE '%manager%'
+                      OR LOWER(COALESCE(r.name, '')) LIKE '%ช่าง%'
+                      OR (:domain <> '' AND (
+                          LOWER(COALESCE(r.code, '')) LIKE :dom_like
+                          OR LOWER(COALESCE(r.name, '')) LIKE :dom_like
+                      ))
+                  )";
+
+        $params = [
+            ':org_id' => $orgId,
+            ':domain' => $domain,
+            ':dom_like' => '%' . $domain . '%',
+        ];
+
+        if ($bId !== null) {
+            $sql .= " AND (ubs.branch_id = :branch_id OR ubs.branch_id IS NULL)";
+            $params[':branch_id'] = $bId;
+        }
+
+        $stmt = $pdo->prepare($sql);
+        $stmt->execute($params);
+        $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+
+        foreach ($rows as $row) {
+            $uid = trim((string) ($row['id'] ?? ''));
+            if ($uid === '' || in_array($uid, $excluded, true)) {
+                continue;
+            }
+            $excluded[] = $uid;
+            $lineTarget = trim((string) ($row['line_user_id'] ?? ''));
+            if ($lineTarget !== '') {
+                $results[$uid] = notify_requester_line($orgId, $lineTarget, $textMessage);
+            }
+        }
+    } catch (Throwable $e) {
+        $results['_error'] = ['ok' => false, 'error' => $e->getMessage()];
+    }
+
+    return $results;
 }

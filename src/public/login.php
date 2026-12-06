@@ -231,7 +231,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             <div class="alert alert-info py-2">
                 <div class="fw-semibold">บัญชี LINE: <?= htmlspecialchars((string) ($pendingLine['display_name'] ?? 'ผู้ใช้งาน LINE'), ENT_QUOTES, 'UTF-8') ?></div>
                 <div class="small">กรุณายืนยัน Username และ Password เพื่อผูกบัญชีในครั้งแรก</div>
-                <a href="/login.php?cancel_bind=1" class="small text-decoration-none">ยกเลิกการผูกบัญชี LINE</a>
+                <div class="d-flex justify-content-between align-items-center mt-1">
+                                    <a href="/login.php?cancel_bind=1" class="small text-decoration-none">ยกเลิกการผูกบัญชี LINE</a>
+                                    <a href="/register_line.php" class="small fw-semibold text-success text-decoration-none">สมัครบัญชีใหม่ด้วย LINE</a>
+                                </div>
             </div>
         <?php endif; ?>
 
