@@ -727,6 +727,7 @@ $pdo->beginTransaction();
                 . "ผู้ดำเนินการ: {$actorName}";
             notify_work_order_to_line_groups($orgId, (string) $woRow['branch_id'], (string) $woRow['service_domain'], $statusMsg);
             if (function_exists('notify_assignee_users_by_domain_branch')) {
+        $requesterUid = trim((string)($requesterUid ?? ($woRow['requester_id'] ?? $woRow['requester_uid'] ?? $woRow['user_id'] ?? $woRow['created_by'] ?? '')));
                 $skipIds = array_values(array_filter([$requesterUid, $userId], static fn($v) => is_string($v) && $v !== ''));
                 notify_assignee_users_by_domain_branch($orgId, (string) $woRow['branch_id'], (string) $woRow['service_domain'], $statusMsg, $skipIds);
             }
