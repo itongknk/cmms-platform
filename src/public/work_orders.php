@@ -263,13 +263,22 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && (string)($_POST['action'] ?? '') ==
                 if ($newAssetId !== null && $newAssetId !== '') {
                     $updWo = $pdo->prepare("UPDATE work_orders SET asset_id = :aid, updated_at = NOW() WHERE id = :id");
                     $updWo->execute([':aid' => $newAssetId, ':id' => $woRow['id']]);
-                    if ($dupCheckAssetId !== '' && (string)$newAssetId === $dupCheckAssetId) {
-                        $_SESSION['flash_success'] = 'พบข้อมูลซ้ำในทะเบียนอุปกรณ์เดิม (' . $codeToUse . ') — ผูกกับใบแจ้งซ่อม ' . (string)$woRow['wo_number'] . ' เรียบร้อยแล้ว (ไม่ได้สร้างรายการซ้ำ)';
+                                        if ($dupCheckAssetId !== '' && (string)$newAssetId === $dupCheckAssetId) {
+                        $_SESSION['wo_flash'] = [
+                            'type' => 'warning',
+                            'msg'  => 'พบข้อมูลซ้ำในทะเบียนอุปกรณ์เดิม (' . $codeToUse . ') — ผูกกับใบแจ้งซ่อม ' . (string)$woRow['wo_number'] . ' เรียบร้อยแล้ว (ไม่ได้สร้างรายการซ้ำ)',
+                        ];
                     } else {
-                        $_SESSION['flash_success'] = 'เพิ่มเข้าทะเบียนอุปกรณ์ใหม่ (' . $codeToUse . ') และผูกกับ ' . (string)$woRow['wo_number'] . ' เรียบร้อยแล้ว';
+                        $_SESSION['wo_flash'] = [
+                            'type' => 'success',
+                            'msg'  => 'เพิ่มเข้าทะเบียนอุปกรณ์ใหม่ (' . $codeToUse . ') และผูกกับ ' . (string)$woRow['wo_number'] . ' เรียบร้อยแล้ว',
+                        ];
                     }
                 } else {
-                    $_SESSION['flash_error'] = 'ไม่สามารถสร้างรายการอุปกรณ์ได้ (กรุณาตรวจสอบรหัสเครื่องหรือหมวดหมู่)';
+                    $_SESSION['wo_flash'] = [
+                        'type' => 'danger',
+                        'msg'  => 'ไม่สามารถสร้างรายการอุปกรณ์ได้ (กรุณาตรวจสอบรหัสเครื่องหรือหมวดหมู่)',
+                    ];
                 }
 /* PROMOTE_WO_STATUS_MSG_END */
         }
