@@ -257,7 +257,8 @@ try {
                     $ph[] = $k;
                     $paramsRecent[$k] = $bid;
                 }
-                $sqlRecent .= ' AND w.branch_id IN (' . implode(',', $ph) . ')';
+                $sqlRecent .= ' AND (w.branch_id IN (' . implode(',', $ph) . ') OR w.requester_user_id = :uid_owner)'; $paramsRecent[':uid_owner'] = (string) ($userId ?? '');
+        // รวมใบแจ้งซ่อมที่ผู้ใช้ปัจจุบันเป็นผู้สร้างด้วย
             } else {
                 $sqlRecent .= cmms_owner_filter_sql($pdo, 'work_orders', 'w', (string) ($userId ?? ''), $paramsRecent, 'own_rec');
             }
@@ -336,7 +337,8 @@ try {
                     $ph[] = $k;
                     $paramsRecent[$k] = $bid;
                 }
-                $sqlRecent .= ' AND w.branch_id IN (' . implode(',', $ph) . ')';
+                $sqlRecent .= ' AND (w.branch_id IN (' . implode(',', $ph) . ') OR w.requester_user_id = :uid_owner)'; $paramsRecent[':uid_owner'] = (string) ($userId ?? '');
+        // รวมใบแจ้งซ่อมที่ผู้ใช้ปัจจุบันเป็นผู้สร้างด้วย
             } else {
                 $sqlRecent .= cmms_owner_filter_sql($pdo, 'work_orders', 'w', (string) ($userId ?? ''), $paramsRecent, 'own_rec');
             }

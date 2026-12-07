@@ -1430,7 +1430,8 @@ if ($isExecutiveView):
                 </div>
             </div>
 
-            <div class="p-2 rounded border bg-light-subtle">
+            <?php if ($__isStaffOrExec): ?>
+<div class="p-2 rounded border bg-light-subtle">
                 <div class="d-flex justify-content-between align-items-center mb-1">
                     <span class="small fw-semibold">สรุปตามสาขา (เรียงตามยอดค่าใช้จ่ายสูงสุด 5 อันดับแรก)</span>
                     <span class="small text-muted"><?= count($execBranchSummary) ?> สาขา</span>
@@ -1472,6 +1473,7 @@ if ($isExecutiveView):
                     </div>
                 <?php endif; ?>
             </div>
+<?php endif; ?>
         </div>
     </div>
 </div>
@@ -1485,7 +1487,8 @@ $pctProgress = (int) round((($statusCounts['assigned'] + $statusCounts['in_progr
 $pctDone = (int) round((($statusCounts['completed'] + $statusCounts['closed']) / $totalAllWo) * 100);
 ?>
 <div class="px-3 pt-3 pb-2 bg-light-subtle border-bottom">
-  <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-2">
+  <?php if ($__isStaffOrExec): ?>
+<div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-2">
     <div class="d-flex flex-wrap gap-1 align-items-center small">
       <span class="fw-semibold text-muted me-1"><i class="fa-solid fa-signal me-1"></i>ติดตามสถานะ:</span>
       <a href="?view_mode=pending" class="badge rounded-pill text-decoration-none wo-track-chip <?= $viewMode === 'pending' && $filterStatus === '' ? 'bg-warning text-dark border border-dark' : 'bg-warning-subtle text-dark border' ?>">รอซ่อม/ค้างงาน (<?= (int) $statusCounts['pending'] ?>)</a>
@@ -1500,6 +1503,7 @@ $pctDone = (int) round((($statusCounts['completed'] + $statusCounts['closed']) /
       โหมดปัจจุบัน: <strong><?= $filterStatus !== '' ? h($statusOptions[$filterStatus] ?? $filterStatus) : ($viewMode === 'pending' ? 'รอซ่อม/ค้างงาน' : ($viewMode === 'done' ? 'เสร็จ/ปิดงาน/ยกเลิก' : 'ทั้งหมด')) ?></strong>
     </div>
   </div>
+<?php endif; ?>
   <div class="progress" style="height: 6px;">
     <div class="progress-bar bg-warning" style="width: <?= $pctPending ?>%"></div>
     <div class="progress-bar bg-primary" style="width: <?= $pctProgress ?>%"></div>
