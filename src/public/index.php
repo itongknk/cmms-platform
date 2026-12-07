@@ -3,78 +3,6 @@
 declare(strict_types=1);
 
 
-// EXEC_VIEW_LOGIC_START
-if (!isset($roleAudienceMode) || !is_string($roleAudienceMode) || $roleAudienceMode === '') {
-    $roleAudienceMode = !empty($isExecutive) ? 'executive' : 'it_admin';
-}
-$isExecutiveView = ($roleAudienceMode === 'executive');
-
-$execSummary = [
-    'total_wo'       => 0,
-    'pending_wo'     => 0,
-    'in_progress_wo' => 0,
-    'done_wo'        => 0,
-    'urgent_wo'      => 0,
-    'by_domain'      => [],
-    'by_branch'      => [],
-];
-
-if ($isExecutiveView && isset($pdo) && $pdo instanceof PDO) {
-    try {
-        $execOrgId = (string) ($orgId ?? ($user['organization_id'] ?? ''));
-        if ($execOrgId !== '') {
-            $sqlExec = "
-                SELECT
-                    COUNT(*) AS total_wo,
-                    COUNT(*) FILTER (WHERE LOWER(COALESCE(status, '')) IN ('submitted', 'assigned', 'on_hold')) AS pending_wo,
-                    COUNT(*) FILTER (WHERE LOWER(COALESCE(status, '')) = 'in_progress') AS in_progress_wo,
-                    COUNT(*) FILTER (WHERE LOWER(COALESCE(status, '')) IN ('completed', 'closed')) AS done_wo,
-                    COUNT(*) FILTER (WHERE LOWER(COALESCE(priority, '')) IN ('high', 'critical') AND LOWER(COALESCE(status, '')) NOT IN ('completed', 'closed', 'cancelled')) AS urgent_wo
-                FROM work_orders
-                WHERE organization_id = :org AND deleted_at IS NULL
-            ";
-            $stExec = $pdo->prepare($sqlExec);
-            $stExec->execute(['org' => $execOrgId]);
-            $agg = $stExec->fetch(PDO::FETCH_ASSOC);
-            if (is_array($agg)) {
-                $execSummary['total_wo']       = (int) ($agg['total_wo'] ?? 0);
-                $execSummary['pending_wo']     = (int) ($agg['pending_wo'] ?? 0);
-                $execSummary['in_progress_wo'] = (int) ($agg['in_progress_wo'] ?? 0);
-                $execSummary['done_wo']        = (int) ($agg['done_wo'] ?? 0);
-                $execSummary['urgent_wo']      = (int) ($agg['urgent_wo'] ?? 0);
-            }
-
-            $stDom = $pdo->prepare("
-                SELECT COALESCE(NULLIF(LOWER(TRIM(service_domain)), ''), 'other') AS dom,
-                       COUNT(*) FILTER (WHERE LOWER(COALESCE(status, '')) NOT IN ('completed', 'closed', 'cancelled')) AS open_cnt,
-                       COUNT(*) AS all_cnt
-                FROM work_orders
-                WHERE organization_id = :org AND deleted_at IS NULL
-                GROUP BY dom
-                ORDER BY open_cnt DESC, all_cnt DESC
-            ");
-            $stDom->execute(['org' => $execOrgId]);
-            $execSummary['by_domain'] = $stDom->fetchAll(PDO::FETCH_ASSOC) ?: [];
-
-            $stBr = $pdo->prepare("
-                SELECT COALESCE(b.code || ' - ' || b.name, b.name, wo.branch_id::text, 'ไม่ระบุสาขา') AS branch_label,
-                       COUNT(*) FILTER (WHERE LOWER(COALESCE(wo.status, '')) NOT IN ('completed', 'closed', 'cancelled')) AS open_cnt,
-                       COUNT(*) AS all_cnt
-                FROM work_orders wo
-                LEFT JOIN branches b ON b.id = wo.branch_id
-                WHERE wo.organization_id = :org AND wo.deleted_at IS NULL
-                GROUP BY branch_label
-                ORDER BY open_cnt DESC, all_cnt DESC
-                LIMIT 6
-            ");
-            $stBr->execute(['org' => $execOrgId]);
-            $execSummary['by_branch'] = $stBr->fetchAll(PDO::FETCH_ASSOC) ?: [];
-        }
-    } catch (Throwable $execErr) {
-        // คงค่าเริ่มต้นหากตารางหรือคอลัมน์ยังไม่อยู่ในบริบทนี้
-    }
-}
-// EXEC_VIEW_LOGIC_END
 require_once __DIR__ . '/includes/bootstrap.php';
 if (!function_exists('cmms_idx_table_exists')) {
     function cmms_idx_table_exists(PDO $pdo, string $tableName): bool
@@ -107,6 +35,61 @@ if (!function_exists('cmms_idx_column_exists')) {
 require_login();
 
 $user = current_user();
+$execRoleCodes = ['executive', 'executive_auditor', 'exec', 'director', 'ceo', 'gm', 'general_manager', 'vp', 'central_maint_mgr', 'regional_manager', 'branch_manager', 'department_head'];
+$userRoleTokens = [];
+foreach (['role', 'role_code', 'role_slug', 'position_code', 'user_type'] as $rk) {
+    if (!empty($user[$rk]) && is_scalar($user[$rk])) {
+        $userRoleTokens[] = strtolower(trim((string) $user[$rk]));
+    }
+}
+foreach (['roles', 'role_codes', 'user_roles'] as $rListKey) {
+    if (!empty($user[$rListKey]) && is_array($user[$rListKey])) {
+        foreach ($user[$rListKey] as $item) {
+            if (is_scalar($item)) {
+                $userRoleTokens[] = strtolower(trim((string) $item));
+            } elseif (is_array($item)) {
+                foreach (['code', 'slug', 'name', 'role_code'] as $subK) {
+                    if (!empty($item[$subK]) && is_scalar($item[$subK])) {
+                        $userRoleTokens[] = strtolower(trim((string) $item[$subK]));
+                    }
+                }
+            }
+        }
+    }
+}
+if (empty($userRoleTokens) && isset($user['id']) && $user['id'] !== '') {
+    try {
+        $dbRole = function_exists('db') ? db() : ($pdo ?? null);
+        if ($dbRole instanceof PDO) {
+            $stRole = $dbRole->prepare("
+                SELECT LOWER(TRIM(r.code))
+                FROM user_roles ur
+                JOIN roles r ON r.id = ur.role_id
+                WHERE ur.user_id::text = :uid
+            ");
+            $stRole->execute(['uid' => (string) $user['id']]);
+            foreach ($stRole->fetchAll(PDO::FETCH_COLUMN) ?: [] as $rc) {
+                if (is_string($rc) && $rc !== '') {
+                    $userRoleTokens[] = $rc;
+                }
+            }
+        }
+    } catch (Throwable $roleErr) {
+        // คงค่าเดิมหากคิวรีบทบาทไม่สำเร็จ
+    }
+}
+$hasExecRole = count(array_intersect($userRoleTokens, $execRoleCodes)) > 0;
+$isExecutiveView = $hasExecRole && !(function_exists('can') && can('org.manage'));
+$roleAudienceMode = $isExecutiveView ? 'executive' : 'it_admin';
+$execSummary = [
+    'total_wo'       => 0,
+    'pending_wo'     => 0,
+    'in_progress_wo' => 0,
+    'done_wo'        => 0,
+    'urgent_wo'      => 0,
+    'by_domain'      => [],
+    'by_branch'      => [],
+];
 $orgId = (string) ($user['organization_id'] ?? '');
 $userId = (string) ($user['id'] ?? '');
 $hasAllBranches = !empty($user['has_all_branches']);
@@ -151,6 +134,61 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && (string) ($_POST['action'] ?? '') =
 
 
 $pdo = db();
+if ($isExecutiveView && isset($pdo) && $pdo instanceof PDO) {
+    try {
+        $execOrgId = (string) ($orgId ?? ($user['organization_id'] ?? ''));
+        if ($execOrgId !== '') {
+            $sqlExec = "
+                SELECT
+                    COUNT(*) AS total_wo,
+                    COUNT(*) FILTER (WHERE LOWER(COALESCE(status, '')) IN ('submitted', 'assigned', 'on_hold')) AS pending_wo,
+                    COUNT(*) FILTER (WHERE LOWER(COALESCE(status, '')) = 'in_progress') AS in_progress_wo,
+                    COUNT(*) FILTER (WHERE LOWER(COALESCE(status, '')) IN ('completed', 'closed')) AS done_wo,
+                    COUNT(*) FILTER (WHERE LOWER(COALESCE(priority, '')) IN ('high', 'critical') AND LOWER(COALESCE(status, '')) NOT IN ('completed', 'closed', 'cancelled')) AS urgent_wo
+                FROM work_orders
+                WHERE organization_id::text = :org AND deleted_at IS NULL
+            ";
+            $stExec = $pdo->prepare($sqlExec);
+            $stExec->execute(['org' => $execOrgId]);
+            $agg = $stExec->fetch(PDO::FETCH_ASSOC);
+            if (is_array($agg)) {
+                $execSummary['total_wo']       = (int) ($agg['total_wo'] ?? 0);
+                $execSummary['pending_wo']     = (int) ($agg['pending_wo'] ?? 0);
+                $execSummary['in_progress_wo'] = (int) ($agg['in_progress_wo'] ?? 0);
+                $execSummary['done_wo']        = (int) ($agg['done_wo'] ?? 0);
+                $execSummary['urgent_wo']      = (int) ($agg['urgent_wo'] ?? 0);
+            }
+
+            $stDom = $pdo->prepare("
+                SELECT COALESCE(NULLIF(LOWER(TRIM(service_domain)), ''), 'other') AS dom,
+                       COUNT(*) FILTER (WHERE LOWER(COALESCE(status, '')) NOT IN ('completed', 'closed', 'cancelled')) AS open_cnt,
+                       COUNT(*) AS all_cnt
+                FROM work_orders
+                WHERE organization_id::text = :org AND deleted_at IS NULL
+                GROUP BY dom
+                ORDER BY open_cnt DESC, all_cnt DESC
+            ");
+            $stDom->execute(['org' => $execOrgId]);
+            $execSummary['by_domain'] = $stDom->fetchAll(PDO::FETCH_ASSOC) ?: [];
+
+            $stBr = $pdo->prepare("
+                SELECT COALESCE(b.code || ' - ' || b.name, b.name, wo.branch_id::text, 'ไม่ระบุสาขา') AS branch_label,
+                       COUNT(*) FILTER (WHERE LOWER(COALESCE(wo.status, '')) NOT IN ('completed', 'closed', 'cancelled')) AS open_cnt,
+                       COUNT(*) AS all_cnt
+                FROM work_orders wo
+                LEFT JOIN branches b ON b.id = wo.branch_id
+                WHERE wo.organization_id::text = :org AND wo.deleted_at IS NULL
+                GROUP BY branch_label
+                ORDER BY open_cnt DESC, all_cnt DESC
+                LIMIT 6
+            ");
+            $stBr->execute(['org' => $execOrgId]);
+            $execSummary['by_branch'] = $stBr->fetchAll(PDO::FETCH_ASSOC) ?: [];
+        }
+    } catch (Throwable $execErr) {
+        // คงค่าเริ่มต้นหาก schema บางส่วนยังไม่พร้อม
+    }
+}
 $pgVersion = 'PostgreSQL 16';
 $pgConnected = false;
 try {
@@ -518,6 +556,141 @@ try {
     </div>
   </div>
 </div>
+<!-- INDEX_EXEC_DONUT_START -->
+<?php if (!empty($isExecutiveView)): ?>
+<?php
+    $idxHasAll = isset($hasAllBranches) ? (bool) $hasAllBranches : !empty($user['has_all_branches']);
+    $idxAllowedBranches = isset($allowedBranchIds) && is_array($allowedBranchIds)
+        ? array_values(array_filter(array_map('strval', $allowedBranchIds), static fn($v) => $v !== ''))
+        : array_values(array_filter(array_map('strval', (array) ($user['branch_ids'] ?? [])), static fn($v) => $v !== ''));
+
+    $idxStatusCounts = [
+        'submitted'   => 0,
+        'assigned'    => 0,
+        'in_progress' => 0,
+        'on_hold'     => 0,
+        'completed'   => 0,
+        'closed'      => 0,
+        'cancelled'   => 0,
+    ];
+    $idxWoTotal = 0;
+
+    if (isset($pdo) && $pdo instanceof PDO) {
+        try {
+            $canQueryScope = $idxHasAll || count($idxAllowedBranches) > 0;
+            $idxOrgId = (string) ($orgId ?? ($user['organization_id'] ?? ''));
+            if ($canQueryScope) {
+                $sql = "SELECT LOWER(TRIM(COALESCE(status, 'submitted'))) AS st, COUNT(*) AS cnt FROM work_orders WHERE deleted_at IS NULL";
+                $params = [];
+                if ($idxOrgId !== '') {
+                    $sql .= " AND organization_id::text = ?";
+                    $params[] = $idxOrgId;
+                }
+                if (!$idxHasAll) {
+                    $placeholders = implode(',', array_fill(0, count($idxAllowedBranches), '?'));
+                    $sql .= " AND COALESCE(branch_id::text, '') IN ($placeholders)";
+                    foreach ($idxAllowedBranches as $bId) {
+                        $params[] = $bId;
+                    }
+                }
+                $sql .= " GROUP BY st";
+
+                $stmt = $pdo->prepare($sql);
+                $stmt->execute($params);
+                $stRows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+
+                foreach ($stRows as $r) {
+                    $k = (string) ($r['st'] ?? '');
+                    $c = (int) ($r['cnt'] ?? 0);
+                    if (array_key_exists($k, $idxStatusCounts)) {
+                        $idxStatusCounts[$k] += $c;
+                    }
+                    $idxWoTotal += $c;
+                }
+            }
+        } catch (Throwable $e) {
+            // คงค่าเริ่มต้นเป็น 0 อย่างปลอดภัยหากคิวรีไม่สำเร็จ
+        }
+    }
+
+    $idxActiveCount = $idxStatusCounts['submitted'] + $idxStatusCounts['assigned'] + $idxStatusCounts['in_progress'] + $idxStatusCounts['on_hold'];
+    $idxDoneCount = $idxStatusCounts['completed'] + $idxStatusCounts['closed'];
+    $idxSegments = [
+        ['key' => 'submitted',   'label' => 'รอรับเรื่อง',     'count' => $idxStatusCounts['submitted'],   'color' => '#f59e0b'],
+        ['key' => 'assigned',    'label' => 'มอบหมายแล้ว',    'count' => $idxStatusCounts['assigned'],    'color' => '#3b82f6'],
+        ['key' => 'in_progress', 'label' => 'กำลังดำเนินการ', 'count' => $idxStatusCounts['in_progress'], 'color' => '#0ea5e9'],
+        ['key' => 'on_hold',     'label' => 'รออะไหล่/พักงาน', 'count' => $idxStatusCounts['on_hold'],     'color' => '#64748b'],
+        ['key' => 'completed',   'label' => 'เสร็จสิ้น',      'count' => $idxStatusCounts['completed'],   'color' => '#10b981'],
+        ['key' => 'closed',      'label' => 'ปิดงาน',         'count' => $idxStatusCounts['closed'],      'color' => '#059669'],
+        ['key' => 'cancelled',   'label' => 'ยกเลิก',         'count' => $idxStatusCounts['cancelled'],   'color' => '#ef4444'],
+    ];
+    $idxSegSum = array_sum(array_column($idxSegments, 'count'));
+    $idxDenom = $idxSegSum > 0 ? $idxSegSum : 1;
+    $idxRadius = 40;
+    $idxCirc = 2 * M_PI * $idxRadius;
+    $idxOffset = 0.0;
+?>
+<div class="card border-0 shadow-sm rounded-3 mb-3" id="execIndexDonutCard">
+    <div class="card-body p-3">
+        <div class="d-flex justify-content-between align-items-center mb-2">
+            <div>
+                <div class="fw-bold small text-dark"><i class="fa-solid fa-chart-pie me-1 text-primary"></i>สัดส่วนใบแจ้งซ่อม</div>
+                <div class="text-muted" style="font-size:0.75rem;">
+                    <?= $idxHasAll ? 'ขอบเขต: ทุกสาขาที่เข้าถึงได้' : 'ขอบเขต: ' . count($idxAllowedBranches) . ' สาขาที่ได้รับสิทธิ์' ?>
+                </div>
+            </div>
+            <a href="/work_orders.php" class="btn btn-sm btn-outline-primary">เปิดใบแจ้งซ่อม</a>
+        </div>
+
+        <div class="d-flex flex-wrap align-items-center gap-3">
+            <div class="position-relative d-inline-flex align-items-center justify-content-center" style="width:96px;height:96px;flex:0 0 96px;">
+                <svg width="96" height="96" viewBox="0 0 100 100" aria-label="กราฟโดนัทสัดส่วนใบแจ้งซ่อม">
+                    <circle cx="50" cy="50" r="<?= $idxRadius ?>" fill="none" stroke="#e2e8f0" stroke-width="12"></circle>
+                    <?php if ($idxSegSum > 0): ?>
+                        <?php foreach ($idxSegments as $seg): ?>
+                            <?php if ($seg['count'] <= 0) continue; ?>
+                            <?php $segLen = ($seg['count'] / $idxDenom) * $idxCirc; ?>
+                            <circle
+                                cx="50"
+                                cy="50"
+                                r="<?= $idxRadius ?>"
+                                fill="none"
+                                stroke="<?= h($seg['color']) ?>"
+                                stroke-width="12"
+                                stroke-dasharray="<?= number_format($segLen, 2, '.', '') ?> <?= number_format($idxCirc, 2, '.', '') ?>"
+                                stroke-dashoffset="<?= number_format(-$idxOffset, 2, '.', '') ?>"
+                                transform="rotate(-90 50 50)"></circle>
+                            <?php $idxOffset += $segLen; ?>
+                        <?php endforeach; ?>
+                    <?php endif; ?>
+                </svg>
+                <div class="position-absolute text-center lh-1">
+                    <div class="fw-bold small text-dark"><?= number_format($idxWoTotal) ?></div>
+                    <div class="text-muted" style="font-size:0.65rem;">ใบงาน</div>
+                </div>
+            </div>
+
+            <div class="flex-grow-1">
+                <div class="d-flex flex-wrap gap-1 mb-2">
+                    <?php foreach ($idxSegments as $seg): ?>
+                        <?php if ($seg['count'] <= 0 && in_array($seg['key'], ['cancelled', 'on_hold'], true)) continue; ?>
+                        <a href="/work_orders.php?status=<?= urlencode($seg['key']) ?>" class="badge rounded-pill text-decoration-none bg-light text-dark border d-inline-flex align-items-center gap-1">
+                            <span style="width:7px;height:7px;border-radius:50%;background:<?= h($seg['color']) ?>;display:inline-block;"></span>
+                            <span><?= h($seg['label']) ?></span>
+                            <strong><?= (int) $seg['count'] ?></strong>
+                        </a>
+                    <?php endforeach; ?>
+                </div>
+                <div class="small text-muted">
+                    ค้าง/กำลังทำ: <strong class="text-warning-emphasis"><?= number_format($idxActiveCount) ?></strong>
+                    &middot; เสร็จ/ปิดงาน: <strong class="text-success"><?= number_format($idxDoneCount) ?></strong>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+<?php endif; ?>
+<!-- INDEX_EXEC_DONUT_END -->
 <?php endif; ?>
 <!-- EXEC_VIEW_UI_END -->
 
@@ -529,7 +702,7 @@ try {
     <?php endif; ?>
 
     <?php if (function_exists('can') && (can('org.manage') || can('settings.manage') || can('audit.view'))): ?>
-<div class="row g-3 mb-3 mb-md-4">
+<div class="row g-3 mb-3 mb-md-4 ops-only-section">
       <div class="col-12 col-md-4">
         <div class="card border-0 shadow-sm h-100">
           <div class="card-body d-flex justify-content-between align-items-start gap-2">
@@ -607,7 +780,7 @@ try {
       </div>
     </div>
 
-    <div class="row g-2 g-md-3 mb-3 mb-md-4">
+    <div class="row g-2 g-md-3 mb-3 mb-md-4 ops-only-section">
       <?php if (function_exists('can') && (can('org.manage') || can('branches.view') || can('audit.view'))): ?>
 <div class="col-6 col-md-4 col-xl-2">
         <div class="card border-0 shadow-sm h-100">
@@ -687,7 +860,7 @@ try {
       </div>
     </div>
 
-    <div class="row g-2 g-md-3 mb-3 mb-md-4">
+    <div class="row g-2 g-md-3 mb-3 mb-md-4 ops-only-section">
       <?php foreach ($domains as $dKey => $dInfo): ?>
         <div class="col-6 col-lg-3">
           <div class="card border-0 shadow-sm h-100">
@@ -705,7 +878,7 @@ try {
       <?php endforeach; ?>
     </div>
 
-    <div class="row g-3 g-md-4">
+    <div class="row g-3 g-md-4 ops-only-section">
       <div class="col-12 col-lg-5">
         <div class="card border-0 shadow-sm h-100">
           <div class="card-header bg-white fw-bold py-3 d-flex justify-content-between align-items-center gap-2">
