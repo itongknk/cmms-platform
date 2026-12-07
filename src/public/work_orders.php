@@ -750,7 +750,14 @@ $pdo->beginTransaction();
                     . "ผู้รับงาน: {$actorName}";
 
                 if (function_exists('notify_work_order_to_line_groups')) {
-                    notify_work_order_to_line_groups($orgId, $accBranchId, $accDomain, $acceptMsg);
+                    $grpRes = notify_work_order_to_line_groups($orgId, $accBranchId, $accDomain, $acceptMsg);
+                    if (is_array($grpRes)) {
+                        foreach ($grpRes as $item) {
+                            if (is_array($item) && empty($item['ok']) && empty($item['skipped'])) {
+                                error_log('accept_work_order group LINE failed: ' . json_encode($item, JSON_UNESCAPED_UNICODE));
+                            }
+                        }
+                    }
                 }
                 if (function_exists('notify_assignee_users_by_domain_branch')) {
                     $accReqUid = trim((string) ($woRow['requester_user_id'] ?? $woRow['requester_id'] ?? $woRow['requester_uid'] ?? $woRow['user_id'] ?? $woRow['created_by'] ?? ''));
@@ -769,7 +776,10 @@ $pdo->beginTransaction();
                             'detail_url'   => $baseUrl !== '' ? ($baseUrl . '/work_orders.php') : '/work_orders.php',
                         ])
                         : $acceptMsg;
-                    notify_user_by_id_line($orgId, $accReqUid, $accReqMsg);
+                    $reqRes = notify_user_by_id_line($orgId, $accReqUid, $accReqMsg);
+                    if (is_array($reqRes) && empty($reqRes['ok']) && empty($reqRes['skipped'])) {
+                        error_log('accept_work_order requester LINE failed: ' . json_encode($reqRes, JSON_UNESCAPED_UNICODE));
+                    }
                 }
             } catch (Throwable $lineErr) {
                 error_log('accept_work_order LINE notify error: ' . $lineErr->getMessage());
