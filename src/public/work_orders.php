@@ -286,6 +286,188 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && (string)($_POST['action'] ?? '') ==
     header('Location: work_orders.php');
     exit;
 }
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && (string)($_POST['action'] ?? '') === 'save_wo_schedule') {
+    $woId = trim((string)($_POST['wo_id'] ?? ''));
+    $techId = trim((string)($_POST['assigned_user_id'] ?? ''));
+    $startRaw = trim((string)($_POST['scheduled_start'] ?? ''));
+    $endRaw = trim((string)($_POST['scheduled_end'] ?? ''));
+    $statusVal = trim((string)($_POST['schedule_status'] ?? 'planned'));
+    $reasonVal = trim((string)($_POST['reason'] ?? ''));
+    $noteVal = trim((string)($_POST['note'] ?? ''));
+    $actorId = trim((string)($user['id'] ?? $_SESSION['cmms_user']['id'] ?? ''));
+
+    $allowedStatus = ['planned', 'confirmed', 'in_progress', 'completed', 'rescheduled', 'cancelled'];
+    if (!in_array($statusVal, $allowedStatus, true)) {
+        $statusVal = 'planned';
+    }
+
+    $startTs = strtotime($startRaw);
+    $endTs = strtotime($endRaw);
+
+    if ($woId === '' || $startTs === false || $endTs === false || $endTs <= $startTs) {
+        $_SESSION['wo_flash'] = [
+            'type' => 'danger',
+            'msg'  => 'กรุณาระบุใบแจ้งซ่อมและช่วงเวลานัดหมายให้ถูกต้อง (เวลาสิ้นสุดต้องมากกว่าเวลาเริ่มต้น)',
+        ];
+        header('Location: work_orders.php');
+        exit;
+    }
+
+    if (isset($pdo) && $pdo instanceof PDO && table_exists_wo($pdo, 'work_order_schedules')) {
+        $stWo = $pdo->prepare("
+            SELECT id, organization_id, branch_id, assigned_user_id, wo_number
+            FROM public.work_orders
+            WHERE id = :id AND deleted_at IS NULL
+            LIMIT 1
+        ");
+        $stWo->execute([':id' => $woId]);
+        $woTarget = $stWo->fetch(PDO::FETCH_ASSOC);
+
+        if (!$woTarget) {
+            $_SESSION['wo_flash'] = ['type' => 'danger', 'msg' => 'ไม่พบใบแจ้งซ่อมที่ต้องการจัดคิว'];
+            header('Location: work_orders.php');
+            exit;
+        }
+
+        $canEditRow = function_exists('can_edit_work_order_row')
+            ? can_edit_work_order_row((bool)($hasAllBranches ?? false), (array)($allowedBranchIds ?? []), $woTarget)
+            : true;
+
+        if (!$canEditRow) {
+            $_SESSION['wo_flash'] = ['type' => 'danger', 'msg' => 'ไม่มีสิทธิ์จัดคิวงานในสาขานี้'];
+            header('Location: work_orders.php');
+            exit;
+        }
+
+        $woOrgId = (string)$woTarget['organization_id'];
+        $woBranchId = (string)$woTarget['branch_id'];
+        $startIso = gmdate('c', $startTs);
+        $endIso = gmdate('c', $endTs);
+        $newTechVal = $techId !== '' ? $techId : null;
+        $oldTechVal = !empty($woTarget['assigned_user_id']) ? (string)$woTarget['assigned_user_id'] : null;
+
+        $overlapCount = 0;
+        if ($newTechVal !== null && $statusVal !== 'cancelled') {
+            $stOv = $pdo->prepare("
+                SELECT COUNT(*)
+                FROM public.work_order_schedules
+                WHERE organization_id = :org_id
+                  AND branch_id = :branch_id
+                  AND assigned_user_id = :tech_id
+                  AND work_order_id <> :wo_id
+                  AND schedule_status <> 'cancelled'
+                  AND scheduled_start < :end_ts
+                  AND scheduled_end > :start_ts
+            ");
+            $stOv->execute([
+                ':org_id'    => $woOrgId,
+                ':branch_id' => $woBranchId,
+                ':tech_id'   => $newTechVal,
+                ':wo_id'     => $woId,
+                ':start_ts'  => $startIso,
+                ':end_ts'    => $endIso,
+            ]);
+            $overlapCount = (int)$stOv->fetchColumn();
+        }
+
+        $pdo->beginTransaction();
+        try {
+            $stPrev = $pdo->prepare("
+                SELECT id, assigned_user_id, scheduled_start, scheduled_end
+                FROM public.work_order_schedules
+                WHERE work_order_id = :wo_id
+                ORDER BY scheduled_start DESC
+                LIMIT 1
+            ");
+            $stPrev->execute([':wo_id' => $woId]);
+            $prevSched = $stPrev->fetch(PDO::FETCH_ASSOC);
+
+            $stIns = $pdo->prepare("
+                INSERT INTO public.work_order_schedules (
+                    organization_id, branch_id, work_order_id, assigned_user_id,
+                    scheduled_start, scheduled_end, schedule_status, estimated_minutes,
+                    note, created_by, updated_by
+                ) VALUES (
+                    :org_id, :branch_id, :wo_id, :tech_id,
+                    :start_ts, :end_ts, :status_val, :est_min,
+                    :note_val, :actor_id, :actor_id
+                )
+                RETURNING id
+            ");
+            $estMin = max(15, (int)round(($endTs - $startTs) / 60));
+            $stIns->execute([
+                ':org_id'     => $woOrgId,
+                ':branch_id'  => $woBranchId,
+                ':wo_id'      => $woId,
+                ':tech_id'    => $newTechVal,
+                ':start_ts'   => $startIso,
+                ':end_ts'     => $endIso,
+                ':status_val' => $statusVal,
+                ':est_min'    => $estMin,
+                ':note_val'   => $noteVal !== '' ? $noteVal : null,
+                ':actor_id'   => $actorId !== '' ? $actorId : null,
+            ]);
+            $newSchedId = (string)$stIns->fetchColumn();
+
+            $stUpdWo = $pdo->prepare("
+                UPDATE public.work_orders
+                SET assigned_user_id = :tech_id,
+                    due_at = :end_ts,
+                    updated_at = NOW()
+                WHERE id = :wo_id
+            ");
+            $stUpdWo->execute([
+                ':tech_id' => $newTechVal,
+                ':end_ts'  => $endIso,
+                ':wo_id'   => $woId,
+            ]);
+
+            if (table_exists_wo($pdo, 'work_order_assignment_logs')) {
+                $stLog = $pdo->prepare("
+                    INSERT INTO public.work_order_assignment_logs (
+                        organization_id, branch_id, work_order_id, schedule_id,
+                        from_user_id, to_user_id, old_start, old_end, new_start, new_end,
+                        reason, changed_by
+                    ) VALUES (
+                        :org_id, :branch_id, :wo_id, :sched_id,
+                        :from_u, :to_u, :old_s, :old_e, :new_s, :new_e,
+                        :reason_val, :actor_id
+                    )
+                ");
+                $stLog->execute([
+                    ':org_id'     => $woOrgId,
+                    ':branch_id'  => $woBranchId,
+                    ':wo_id'      => $woId,
+                    ':sched_id'   => $newSchedId,
+                    ':from_u'     => $prevSched['assigned_user_id'] ?? $oldTechVal,
+                    ':to_u'       => $newTechVal,
+                    ':old_s'      => $prevSched['scheduled_start'] ?? null,
+                    ':old_e'      => $prevSched['scheduled_end'] ?? null,
+                    ':new_s'      => $startIso,
+                    ':new_e'      => $endIso,
+                    ':reason_val' => $reasonVal !== '' ? $reasonVal : 'จัดคิว/อัปเดตนัดหมายช่างจากหน้าใบแจ้งซ่อม',
+                    ':actor_id'   => $actorId !== '' ? $actorId : null,
+                ]);
+            }
+
+            $pdo->commit();
+            $_SESSION['wo_flash'] = [
+                'type' => $overlapCount > 0 ? 'warning' : 'success',
+                'msg'  => $overlapCount > 0
+                    ? 'บันทึกคิวงาน ' . (string)$woTarget['wo_number'] . ' แล้ว (พบช่วงเวลาคาบเกี่ยว ' . $overlapCount . ' คิวของช่างคนเดียวกัน)'
+                    : 'บันทึกคิวงานและประวัติการมอบหมายของ ' . (string)$woTarget['wo_number'] . ' เรียบร้อยแล้ว',
+            ];
+        } catch (Throwable $e) {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            $_SESSION['wo_flash'] = ['type' => 'danger', 'msg' => 'ไม่สามารถบันทึกคิวงานได้'];
+        }
+    }
+
+    header('Location: work_orders.php');
+    exit;
+}
 
 $flash = null;
 if (!empty($_SESSION['wo_flash']) && is_array($_SESSION['wo_flash'])) {
@@ -1767,7 +1949,17 @@ $__mCanClaimWo = !$isExecReadOnly && (bool) $canUpdateWorkOrder
               <tr>
                 <td colspan="7" class="text-center text-muted py-4">
                   <?= $hasActiveFilter ? 'ไม่พบรายการใบแจ้งซ่อมที่ตรงกับเงื่อนไขการกรอง' : 'ยังไม่มีรายการใบแจ้งซ่อมในขอบเขตสาขาของคุณ' ?>
-                </td>
+                            
+                                <button type="button"
+                                        class="btn btn-sm btn-outline-dark w-100 mt-1 js-open-wo-schedule"
+                                        data-bs-toggle="modal"
+                                        data-bs-target="#woScheduleModal"
+                                        data-wo-id="<?= h((string)($wo['id'] ?? '')) ?>"
+                                        data-wo-number="<?= h((string)($wo['wo_number'] ?? '')) ?>"
+                                        data-tech-id="<?= h((string)($wo['assigned_user_id'] ?? '')) ?>">
+                                    จัดคิวช่าง
+                                </button>
+                            </td>
               </tr>
             <?php else: ?>
               <?php foreach ($visibleWorkOrders as $wo): ?>
@@ -1876,6 +2068,7 @@ $__canClaimWo = !$isExecReadOnly && (bool) $canUpdateWorkOrder
 <?php else: ?>
   <a href="assets.php" class="btn btn-sm btn-outline-success w-100 mt-1">ในทะเบียนแล้ว</a>
 <?php endif; ?>
+
                   </td>
                 </tr>
               <?php endforeach; ?>
@@ -1887,6 +2080,133 @@ $__canClaimWo = !$isExecReadOnly && (bool) $canUpdateWorkOrder
 
     <div class="card border-0 shadow-sm mt-3 mt-md-4">
       <?php if ($__isStaffOrExec): ?>
+<?php
+$__schedRows = [];
+$__schedLogs = [];
+$__schedTechs = [];
+$__schedErr = '';
+if (isset($pdo) && $pdo instanceof PDO) {
+    try {
+        $stTech = $pdo->query("
+            SELECT id, COALESCE(NULLIF(TRIM(username), ''), id::text) AS display_name
+            FROM public.users
+            WHERE deleted_at IS NULL
+            ORDER BY display_name ASC
+            LIMIT 100
+        ");
+        $__schedTechs = $stTech ? ($stTech->fetchAll(PDO::FETCH_ASSOC) ?: []) : [];
+    } catch (Throwable $e) {
+        $__schedErr .= 'TECH_ERR: ' . $e->getMessage() . ' ';
+    }
+    try {
+        $stSc = $pdo->query("
+            SELECT s.id, s.work_order_id, s.assigned_user_id, s.scheduled_start, s.scheduled_end,
+                   s.schedule_status, s.note,
+                   wo.wo_number, wo.title AS wo_title,
+                   COALESCE(NULLIF(TRIM(u.username), ''), '-') AS tech_name
+            FROM public.work_order_schedules s
+            LEFT JOIN public.work_orders wo ON wo.id = s.work_order_id
+            LEFT JOIN public.users u ON u.id = s.assigned_user_id
+            ORDER BY s.created_at DESC NULLS LAST, s.scheduled_start ASC
+            LIMIT 15
+        ");
+        $__schedRows = $stSc ? ($stSc->fetchAll(PDO::FETCH_ASSOC) ?: []) : [];
+    } catch (Throwable $e) {
+        $__schedErr .= 'SCHED_ERR: ' . $e->getMessage() . ' ';
+    }
+    try {
+        $stLg = $pdo->query("
+            SELECT l.changed_at, l.reason, l.new_start, l.new_end,
+                   wo.wo_number,
+                   COALESCE(NULLIF(TRIM(tu.username), ''), '-') AS to_tech_name
+            FROM public.work_order_assignment_logs l
+            LEFT JOIN public.work_orders wo ON wo.id = l.work_order_id
+            LEFT JOIN public.users tu ON tu.id = l.to_user_id
+            ORDER BY l.changed_at DESC
+            LIMIT 10
+        ");
+        $__schedLogs = $stLg ? ($stLg->fetchAll(PDO::FETCH_ASSOC) ?: []) : [];
+    } catch (Throwable $e) {
+        $__schedErr .= 'LOG_ERR: ' . $e->getMessage() . ' ';
+    }
+}
+?>
+<div class="container-fluid my-4" id="woSchedulePanel">
+    <?php if ($__schedErr !== ''): ?>
+        <div class="alert alert-warning small"><?= h($__schedErr) ?></div>
+    <?php endif; ?>
+    <div class="card border-0 shadow-sm mb-3">
+        <div class="card-header bg-white fw-bold">ตารางคิวช่างและนัดหมายใบแจ้งซ่อม (ล่าสุด 15 รายการ)</div>
+        <div class="card-body p-0">
+            <div class="table-responsive">
+                <table class="table table-sm table-hover align-middle mb-0">
+                    <thead class="table-light">
+                        <tr>
+                            <th>เลขใบงาน</th>
+                            <th>ชื่องาน</th>
+                            <th>ช่างผู้รับผิดชอบ</th>
+                            <th>ช่วงเวลานัดหมาย</th>
+                            <th>สถานะคิว</th>
+                            <th>หมายเหตุ</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        <?php if (empty($__schedRows)): ?>
+                            <tr><td colspan="6" class="text-center text-muted py-3">ยังไม่มีรายการคิวงาน</td></tr>
+                        <?php else: ?>
+                            <?php foreach ($__schedRows as $sr): ?>
+                                <tr>
+                                    <td><?= h((string)($sr['wo_number'] ?? '')) ?></td>
+                                    <td><?= h((string)($sr['wo_title'] ?? '')) ?></td>
+                                    <td><?= h((string)($sr['tech_name'] ?? '-')) ?></td>
+                                    <td><?= h((string)($sr['scheduled_start'] ?? '')) ?> - <?= h((string)($sr['scheduled_end'] ?? '')) ?></td>
+                                    <td><?= h((string)($sr['schedule_status'] ?? '')) ?></td>
+                                    <td><?= h((string)($sr['note'] ?? '-')) ?></td>
+                                </tr>
+                            <?php endforeach; ?>
+                        <?php endif; ?>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+
+    <div class="card border-0 shadow-sm">
+        <div class="card-header bg-white fw-bold">ประวัติการจัดคิวและเลื่อนนัดล่าสุด</div>
+        <div class="card-body p-0">
+            <div class="table-responsive">
+                <table class="table table-sm align-middle mb-0">
+                    <thead class="table-light">
+                        <tr>
+                            <th>เวลาที่เปลี่ยน</th>
+                            <th>เลขใบงาน</th>
+                            <th>ช่างที่รับมอบหมาย</th>
+                            <th>ช่วงเวลาใหม่</th>
+                            <th>เหตุผล</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        <?php if (empty($__schedLogs)): ?>
+                            <tr><td colspan="5" class="text-center text-muted py-3">ยังไม่มีประวัติการเปลี่ยนคิว</td></tr>
+                        <?php else: ?>
+                            <?php foreach ($__schedLogs as $lg): ?>
+                                <tr>
+                                    <td><?= h((string)($lg['changed_at'] ?? '')) ?></td>
+                                    <td><?= h((string)($lg['wo_number'] ?? '')) ?></td>
+                                    <td><?= h((string)($lg['to_tech_name'] ?? '-')) ?></td>
+                                    <td><?= h((string)($lg['new_start'] ?? '')) ?> - <?= h((string)($lg['new_end'] ?? '')) ?></td>
+                                    <td><?= h((string)($lg['reason'] ?? '-')) ?></td>
+                                </tr>
+                            <?php endforeach; ?>
+                        <?php endif; ?>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+</div>
+
+
 <div class="card-header bg-white fw-bold d-flex flex-column flex-md-row justify-content-between align-items-md-center gap-2 py-3">
         <span class="text-break">ประวัติการซ่อมตามรหัสเครื่อง (อ้างอิงจากใบแจ้งซ่อมในขอบเขตสิทธิ์ของคุณ)</span>
         <form method="get" class="d-flex flex-column flex-sm-row gap-2">
@@ -2131,6 +2451,144 @@ document.addEventListener('click', function (e) {
   document.getElementById('promoteWoId').value = btn.getAttribute('data-wo-id') || '';
   document.getElementById('promoteWoNumber').textContent = btn.getAttribute('data-wo-number') || '-';
   document.getElementById('promoteAssetCode').value = btn.getAttribute('data-suggested-code') || '';
+});
+</script>
+
+
+<?php
+$__schedRows = [];
+$__schedLogs = [];
+$__schedTechs = [];
+$__schedErr = '';
+if (isset($pdo) && $pdo instanceof PDO) {
+    try {
+        $stTech = $pdo->query("
+            SELECT id, COALESCE(NULLIF(TRIM(username), ''), id::text) AS display_name
+            FROM public.users
+            WHERE deleted_at IS NULL
+            ORDER BY display_name ASC
+            LIMIT 100
+        ");
+        $__schedTechs = $stTech ? ($stTech->fetchAll(PDO::FETCH_ASSOC) ?: []) : [];
+    } catch (Throwable $e) {
+        $__schedErr .= 'TECH_ERR: ' . $e->getMessage() . ' ';
+    }
+    try {
+        $stSc = $pdo->query("
+            SELECT s.id, s.work_order_id, s.assigned_user_id, s.scheduled_start, s.scheduled_end,
+                   s.schedule_status, s.note,
+                   wo.wo_number, wo.title AS wo_title,
+                   COALESCE(NULLIF(TRIM(u.username), ''), '-') AS tech_name
+            FROM public.work_order_schedules s
+            LEFT JOIN public.work_orders wo ON wo.id = s.work_order_id
+            LEFT JOIN public.users u ON u.id = s.assigned_user_id
+            ORDER BY s.created_at DESC NULLS LAST, s.scheduled_start ASC
+            LIMIT 15
+        ");
+        $__schedRows = $stSc ? ($stSc->fetchAll(PDO::FETCH_ASSOC) ?: []) : [];
+    } catch (Throwable $e) {
+        $__schedErr .= 'SCHED_ERR: ' . $e->getMessage() . ' ';
+    }
+    try {
+        $stLg = $pdo->query("
+            SELECT l.changed_at, l.reason, l.new_start, l.new_end,
+                   wo.wo_number,
+                   COALESCE(NULLIF(TRIM(tu.username), ''), '-') AS to_tech_name
+            FROM public.work_order_assignment_logs l
+            LEFT JOIN public.work_orders wo ON wo.id = l.work_order_id
+            LEFT JOIN public.users tu ON tu.id = l.to_user_id
+            ORDER BY l.changed_at DESC
+            LIMIT 10
+        ");
+        $__schedLogs = $stLg ? ($stLg->fetchAll(PDO::FETCH_ASSOC) ?: []) : [];
+    } catch (Throwable $e) {
+        $__schedErr .= 'LOG_ERR: ' . $e->getMessage() . ' ';
+    }
+}
+?>
+
+<div class="modal fade" id="woScheduleModal" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog">
+        <form method="post" class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title">จัดคิวช่าง / กำหนดนัดหมาย</h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+            </div>
+            <div class="modal-body">
+                <input type="hidden" name="action" value="save_wo_schedule">
+                <input type="hidden" name="wo_id" id="woScheduleWoId" value="">
+                <div class="mb-2 small text-muted">
+                    ใบแจ้งซ่อม: <strong id="woScheduleWoNumber">-</strong>
+                </div>
+                <div class="mb-3">
+                    <label for="woScheduleTech" class="form-label fw-semibold">ช่างผู้รับผิดชอบ</label>
+                    <select name="assigned_user_id" id="woScheduleTech" class="form-select">
+                        <option value="">-- ไม่ระบุ / รอจัดสรร --</option>
+                        <?php foreach ($__schedTechs as $stU): ?>
+                            <option value="<?= h((string)($stU['id'] ?? '')) ?>"><?= h((string)($stU['display_name'] ?? '')) ?></option>
+                        <?php endforeach; ?>
+                    </select>
+                </div>
+                <div class="row g-2 mb-3">
+                    <div class="col-md-6">
+                        <label for="woScheduleStart" class="form-label fw-semibold">วันเวลาเริ่มนัด</label>
+                        <input type="datetime-local" name="scheduled_start" id="woScheduleStart" class="form-control" required>
+                    </div>
+                    <div class="col-md-6">
+                        <label for="woScheduleEnd" class="form-label fw-semibold">วันเวลาสิ้นสุดนัด</label>
+                        <input type="datetime-local" name="scheduled_end" id="woScheduleEnd" class="form-control" required>
+                    </div>
+                </div>
+                <div class="mb-3">
+                    <label for="woScheduleStatus" class="form-label fw-semibold">สถานะคิว</label>
+                    <select name="schedule_status" id="woScheduleStatus" class="form-select">
+                        <option value="planned">planned (วางแผนแล้ว)</option>
+                        <option value="confirmed">confirmed (ยืนยันนัดหมาย)</option>
+                        <option value="in_progress">in_progress (กำลังเข้าหน้างาน)</option>
+                        <option value="rescheduled">rescheduled (เลื่อนนัด)</option>
+                        <option value="completed">completed (เสร็จสิ้นตามนัด)</option>
+                        <option value="cancelled">cancelled (ยกเลิกคิว)</option>
+                    </select>
+                </div>
+                <div class="mb-3">
+                    <label for="woScheduleReason" class="form-label fw-semibold">เหตุผลการจัดคิว / การเลื่อนนัด</label>
+                    <input type="text" name="reason" id="woScheduleReason" class="form-control" placeholder="เช่น มอบหมายช่างประจำสาขา หรือ เลื่อนตามคิวอะไหล่">
+                </div>
+                <div class="mb-2">
+                    <label for="woScheduleNote" class="form-label fw-semibold">หมายเหตุหน้างาน</label>
+                    <input type="text" name="note" id="woScheduleNote" class="form-control" placeholder="รายละเอียดเพิ่มเติม">
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">ยกเลิก</button>
+                <button type="submit" class="btn btn-primary">บันทึกคิวงาน</button>
+            </div>
+        </form>
+    </div>
+</div>
+
+<script>
+document.addEventListener('click', function (e) {
+    const btn = e.target.closest('.js-open-wo-schedule');
+    if (!btn) return;
+    document.getElementById('woScheduleWoId').value = btn.getAttribute('data-wo-id') || '';
+    document.getElementById('woScheduleWoNumber').textContent = btn.getAttribute('data-wo-number') || '-';
+    const techSelect = document.getElementById('woScheduleTech');
+    if (techSelect) {
+        techSelect.value = btn.getAttribute('data-tech-id') || '';
+    }
+    const startInput = document.getElementById('woScheduleStart');
+    const endInput = document.getElementById('woScheduleEnd');
+    if (startInput && endInput && !startInput.value) {
+        const now = new Date();
+        now.setMinutes(0, 0, 0);
+        now.setHours(now.getHours() + 1);
+        const pad = (n) => String(n).padStart(2, '0');
+        const fmt = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+        startInput.value = fmt(now);
+        const end = new Date(now.getTime() + 60 * 60 * 1000);
+        endInput.value = fmt(end);
+    }
 });
 </script>
 </body>
