@@ -739,6 +739,41 @@ $pdo->beginTransaction();
             }
             $pdo->commit();
 
+            try {
+                $accWoNum = (string) ($woRow['wo_number'] ?? $woId);
+                $accTitle = (string) ($woRow['title'] ?? '-');
+                $accBranchId = (string) ($woRow['branch_id'] ?? '');
+                $accDomain = (string) ($woRow['service_domain'] ?? '');
+                $acceptMsg = "🛠️ รับงานใบแจ้งซ่อม {$accWoNum}\n"
+                    . "หัวข้อ: {$accTitle}\n"
+                    . "สถานะ: กำลังซ่อม (In Progress)\n"
+                    . "ผู้รับงาน: {$actorName}";
+
+                if (function_exists('notify_work_order_to_line_groups')) {
+                    notify_work_order_to_line_groups($orgId, $accBranchId, $accDomain, $acceptMsg);
+                }
+                if (function_exists('notify_assignee_users_by_domain_branch')) {
+                    $accReqUid = trim((string) ($woRow['requester_user_id'] ?? $woRow['requester_id'] ?? $woRow['requester_uid'] ?? $woRow['user_id'] ?? $woRow['created_by'] ?? ''));
+                    $accSkipIds = array_values(array_filter([$accReqUid, $actorUserId], static fn($v) => is_string($v) && $v !== ''));
+                    notify_assignee_users_by_domain_branch($orgId, $accBranchId, $accDomain, $acceptMsg, $accSkipIds);
+                }
+                $accReqUid = trim((string) ($woRow['requester_user_id'] ?? $woRow['requester_id'] ?? $woRow['requester_uid'] ?? ''));
+                if ($accReqUid !== '' && function_exists('notify_user_by_id_line')) {
+                    $baseUrl = function_exists('detect_public_base_url_wo') ? detect_public_base_url_wo() : '';
+                    $accReqMsg = function_exists('build_requester_wo_status_message')
+                        ? build_requester_wo_status_message([
+                            'wo_number'    => $accWoNum,
+                            'title'        => $accTitle,
+                            'status_label' => 'กำลังซ่อม (In Progress)',
+                            'actor_name'   => $actorName,
+                            'detail_url'   => $baseUrl !== '' ? ($baseUrl . '/work_orders.php') : '/work_orders.php',
+                        ])
+                        : $acceptMsg;
+                    notify_user_by_id_line($orgId, $accReqUid, $accReqMsg);
+                }
+            } catch (Throwable $lineErr) {
+                error_log('accept_work_order LINE notify error: ' . $lineErr->getMessage());
+            }
             $_SESSION['wo_flash'] = [
                 'type' => 'success',
                 'msg'  => 'รับงานใบแจ้งซ่อม ' . (string) ($woRow['wo_number'] ?? $woId) . ' โดย ' . $actorName . ' และเปลี่ยนสถานะเป็นกำลังซ่อม (In Progress) เรียบร้อยแล้ว',
@@ -1653,7 +1688,24 @@ $pctDone = (int) round((($statusCounts['completed'] + $statusCounts['closed']) /
                 </div>
               <?php endif; ?>
 
-              <form method="post" action="/work_orders.php<?= $returnFilterQuery ? '?' . h(http_build_query($returnFilterQuery)) : '' ?>" class="d-flex gap-2 mb-2 status-update-form">
+              <?php
+$__mWoSt = strtolower(trim((string) ($wo['status'] ?? '')));
+$__mWoAssignee = trim((string) ($wo['assigned_user_id'] ?? $wo['assigned_to'] ?? ''));
+$__mWoBranch = trim((string) ($wo['branch_id'] ?? ''));
+$__mCanClaimWo = !$isExecReadOnly && (bool) $canUpdateWorkOrder
+    && ($hasAllBranches || ($__mWoBranch !== '' && in_array($__mWoBranch, (array) $allowedBranchIds, true)))
+    && in_array($__mWoSt, ['submitted', 'assigned'], true)
+    && $__mWoAssignee === '';
+?>
+<?php if ($__mCanClaimWo): ?>
+  <form method="post" action="/work_orders.php<?= !empty($returnFilterQuery) ? '?' . h(http_build_query($returnFilterQuery)) : '' ?>" class="mb-2">
+    <input type="hidden" name="csrf_token" value="<?= h(csrf_token()) ?>">
+    <input type="hidden" name="action" value="accept_work_order">
+    <input type="hidden" name="work_order_id" value="<?= h($wid) ?>">
+    <button type="submit" class="btn btn-sm btn-success w-100"><i class="fa-solid fa-hand-holding-hand me-1"></i>รับงาน</button>
+  </form>
+<?php endif; ?>
+<form method="post" action="/work_orders.php<?= $returnFilterQuery ? '?' . h(http_build_query($returnFilterQuery)) : '' ?>" class="d-flex gap-2 mb-2 status-update-form">
                 <input type="hidden" name="csrf_token" value="<?= h(csrf_token()) ?>">
                 <input type="hidden" name="action" value="update_status">
                 <input type="hidden" name="wo_id" value="<?= h($wid) ?>">
