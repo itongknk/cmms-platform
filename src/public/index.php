@@ -76,6 +76,33 @@ if ($isExecutiveView && isset($pdo) && $pdo instanceof PDO) {
 }
 // EXEC_VIEW_LOGIC_END
 require_once __DIR__ . '/includes/bootstrap.php';
+if (!function_exists('cmms_idx_table_exists')) {
+    function cmms_idx_cmms_idx_table_exists(PDO $pdo, string $tableName): bool
+    {
+        $stmt = $pdo->prepare(
+            "SELECT EXISTS (
+                SELECT 1 FROM information_schema.tables
+                WHERE table_schema = 'public' AND table_name = :t
+            )"
+        );
+        $stmt->execute(['t' => $tableName]);
+        return filter_var($stmt->fetchColumn(), FILTER_VALIDATE_BOOLEAN);
+    }
+}
+
+if (!function_exists('cmms_idx_column_exists')) {
+    function cmms_idx_cmms_idx_column_exists(PDO $pdo, string $tableName, string $columnName): bool
+    {
+        $stmt = $pdo->prepare(
+            "SELECT EXISTS (
+                SELECT 1 FROM information_schema.columns
+                WHERE table_schema = 'public' AND table_name = :t AND column_name = :c
+            )"
+        );
+        $stmt->execute(['t' => $tableName, 'c' => $columnName]);
+        return filter_var($stmt->fetchColumn(), FILTER_VALIDATE_BOOLEAN);
+    }
+}
 
 require_login();
 
@@ -120,36 +147,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && (string) ($_POST['action'] ?? '') =
         $redisTestResult = ['ok' => false, 'msg' => 'Redis Error: ' . $e->getMessage()];
     }
 }
-
-function table_exists(PDO $pdo, string $tableName): bool
-{
-    $stmt = $pdo->prepare(
-        "SELECT EXISTS (
-            SELECT 1 FROM information_schema.tables
-            WHERE table_schema = 'public' AND table_name = :t
-        )"
-    );
-    $stmt->execute(['t' => $tableName]);
-    return (bool) $stmt->fetchColumn();
 }
 
-function column_exists(PDO $pdo, string $tableName, string $columnName): bool
-{
-    $stmt = $pdo->prepare(
-        "SELECT EXISTS (
-            SELECT 1 FROM information_schema.columns
-            WHERE table_schema = 'public' AND table_name = :t AND column_name = :c
-        )"
-    );
-    $stmt->execute(['t' => $tableName, 'c' => $columnName]);
-    return (bool) $stmt->fetchColumn();
-
-    }}
 
 $pdo = db();
 $pgVersion = 'PostgreSQL 16';
 $pgConnected = false;
-
 try {
     $pgVersion = (string) ($pdo->query('SELECT version()')->fetchColumn() ?: 'PostgreSQL 16');
     $pgConnected = true;
@@ -189,7 +192,7 @@ function cmms_owner_filter_sql(PDO $pdo, string $table, string $alias, string $u
     $conds = [];
     $idx = 0;
     foreach (['requester_user_id', 'requester_id', 'created_by_user_id', 'created_by', 'user_id'] as $col) {
-        if (column_exists($pdo, $table, $col)) {
+        if (cmms_idx_column_exists($pdo, $table, $col)) {
             $paramKey = ':' . $prefix . '_' . $idx;
             $conds[] = $colPrefix . $col . '::text = ' . $paramKey;
             $params[$paramKey] = $userId;
@@ -213,20 +216,20 @@ $counts = [
                 || (function_exists('can') && (can('org.manage') || can('work_orders.view_all') || can('branches.view')));
 
             foreach (['branches', 'users', 'roles', 'assets', 'vehicles', 'work_orders'] as $tbl) {
-                if (!table_exists($pdo, $tbl)) {
+                if (!cmms_idx_table_exists($pdo, $tbl)) {
                     $counts[$tbl] = 0;
                     continue;
                 }
                 $sql = "SELECT COUNT(*) FROM {$tbl} WHERE 1=1";
                 $params = [];
-                if ($effOrgId !== '' && column_exists($pdo, $tbl, 'organization_id')) {
+                if ($effOrgId !== '' && cmms_idx_column_exists($pdo, $tbl, 'organization_id')) {
                     $sql .= " AND organization_id = :org";
                     $params[':org'] = $effOrgId;
                 }
-                if (column_exists($pdo, $tbl, 'deleted_at')) {
+                if (cmms_idx_column_exists($pdo, $tbl, 'deleted_at')) {
                     $sql .= " AND deleted_at IS NULL";
                 }
-                if (!$isAdminScope && column_exists($pdo, $tbl, 'branch_id')) {
+                if (!$isAdminScope && cmms_idx_column_exists($pdo, $tbl, 'branch_id')) {
                     if (!empty($allowedBranchIds)) {
                         $ph = [];
                         foreach ($allowedBranchIds as $idxBr => $bid) {
@@ -234,13 +237,13 @@ $counts = [
                             $ph[] = $kBr;
                             $params[$kBr] = $bid;
                         }
-                        if ($tbl === 'work_orders' && column_exists($pdo, 'work_orders', 'requester_user_id')) {
+                        if ($tbl === 'work_orders' && cmms_idx_column_exists($pdo, 'work_orders', 'requester_user_id')) {
                             $sql .= " AND (branch_id IN (" . implode(',', $ph) . ") OR requester_user_id = :uid_owner_{$tbl})";
                             $params[":uid_owner_{$tbl}"] = (string) ($userId ?? '');
                         } else {
                             $sql .= " AND branch_id IN (" . implode(',', $ph) . ")";
                         }
-                    } elseif ($tbl === 'work_orders' && column_exists($pdo, 'work_orders', 'requester_user_id')) {
+                    } elseif ($tbl === 'work_orders' && cmms_idx_column_exists($pdo, 'work_orders', 'requester_user_id')) {
                         $sql .= " AND requester_user_id = :uid_owner_{$tbl}";
                         $params[":uid_owner_{$tbl}"] = (string) ($userId ?? '');
                     } else {
@@ -263,17 +266,17 @@ $domains = [
 
 $recentWorkOrders = [];
 try {
-    if (table_exists($pdo, 'work_orders')) {
-        $domainCol = column_exists($pdo, 'work_orders', 'service_domain')
+    if (cmms_idx_table_exists($pdo, 'work_orders')) {
+        $domainCol = cmms_idx_column_exists($pdo, 'work_orders', 'service_domain')
             ? "LOWER(COALESCE(service_domain::text, 'facility'))"
             : "'facility'";
 
         $sqlDomain = "SELECT {$domainCol} AS domain_key, COUNT(*) AS cnt FROM work_orders WHERE organization_id = :org";
         $paramsDomain = ['org' => $orgId];
-        if (column_exists($pdo, 'work_orders', 'deleted_at')) {
+        if (cmms_idx_column_exists($pdo, 'work_orders', 'deleted_at')) {
             $sqlDomain .= ' AND deleted_at IS NULL';
         }
-        if (!$hasAllBranches && column_exists($pdo, 'work_orders', 'branch_id')) {
+        if (!$isAdminScope && cmms_idx_column_exists($pdo, 'work_orders', 'branch_id')) {
             if ($allowedBranchIds) {
                 $ph = [];
                 foreach ($allowedBranchIds as $i => $bid) {
@@ -296,22 +299,22 @@ try {
             }
         }
 
-        $titleExpr = column_exists($pdo, 'work_orders', 'title')
+        $titleExpr = cmms_idx_column_exists($pdo, 'work_orders', 'title')
             ? "COALESCE(w.title, w.wo_number, 'ใบแจ้งซ่อม')"
-            : (column_exists($pdo, 'work_orders', 'wo_number') ? 'w.wo_number' : "'ใบแจ้งซ่อม'");
-        $woNumExpr = column_exists($pdo, 'work_orders', 'wo_number') ? "COALESCE(w.wo_number, '')" : "''";
-        $statusExpr = column_exists($pdo, 'work_orders', 'status') ? "COALESCE(w.status::text, 'submitted')" : "'submitted'";
-        $domExpr = column_exists($pdo, 'work_orders', 'service_domain') ? "LOWER(COALESCE(w.service_domain::text, 'facility'))" : "'facility'";
-        $createdExpr = column_exists($pdo, 'work_orders', 'created_at') ? 'w.created_at' : 'NOW()';
+            : (cmms_idx_column_exists($pdo, 'work_orders', 'wo_number') ? 'w.wo_number' : "'ใบแจ้งซ่อม'");
+        $woNumExpr = cmms_idx_column_exists($pdo, 'work_orders', 'wo_number') ? "COALESCE(w.wo_number, '')" : "''";
+        $statusExpr = cmms_idx_column_exists($pdo, 'work_orders', 'status') ? "COALESCE(w.status::text, 'submitted')" : "'submitted'";
+        $domExpr = cmms_idx_column_exists($pdo, 'work_orders', 'service_domain') ? "LOWER(COALESCE(w.service_domain::text, 'facility'))" : "'facility'";
+        $createdExpr = cmms_idx_column_exists($pdo, 'work_orders', 'created_at') ? 'w.created_at' : 'NOW()';
 
         $sqlRecent = "SELECT w.id, {$woNumExpr} AS wo_number, {$titleExpr} AS title, {$domExpr} AS service_domain, {$statusExpr} AS status, {$createdExpr} AS created_at
                       FROM work_orders w
                       WHERE w.organization_id = :org";
         $paramsRecent = ['org' => $orgId];
-        if (column_exists($pdo, 'work_orders', 'deleted_at')) {
+        if (cmms_idx_column_exists($pdo, 'work_orders', 'deleted_at')) {
             $sqlRecent .= ' AND w.deleted_at IS NULL';
         }
-        if (!$hasAllBranches && column_exists($pdo, 'work_orders', 'branch_id')) {
+        if (!$isAdminScope && cmms_idx_column_exists($pdo, 'work_orders', 'branch_id')) {
             if ($allowedBranchIds) {
                 $ph = [];
                 foreach ($allowedBranchIds as $i => $bid) {
@@ -336,7 +339,7 @@ try {
 
 $auditRows = [];
 try {
-    if (table_exists($pdo, 'audit_logs')) {
+    if (cmms_idx_table_exists($pdo, 'audit_logs')) {
         $stAudit = $pdo->prepare(
             "SELECT a.action, a.entity_type, a.created_at,
                     COALESCE(u.username, 'system') AS actor_name
