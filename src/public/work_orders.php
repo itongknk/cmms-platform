@@ -324,6 +324,11 @@ $canUpdateWorkOrder =
         'it_technician',
         'general_technician',
     ]);
+$__woRoles = array_map(static fn($r) => strtolower(trim((string) $r)), (array) ($user['role_codes'] ?? []));
+$__singleRole = strtolower(trim((string) ($user['role'] ?? $user['user_role'] ?? '')));
+if ($__singleRole !== '') { $__woRoles[] = $__singleRole; }
+$__isStaffOrExec = $hasAllBranches || $canUpdateWorkOrder || (bool) array_intersect($__woRoles, ['system_admin', 'admin', 'super_admin', 'manager', 'executive', 'director', 'technician', 'tech', 'engineer', 'supervisor']);
+
 $isExecReadOnly = (bool) array_intersect($woRoleCodes, [
     'executive',
     'exec',
@@ -341,8 +346,14 @@ function can_edit_work_order_row(
     array $woRow,
     bool $canUpdateWorkOrder,
     bool $hasAllBranches,
-    array $allowedBranchIds
+    array $allowedBranchIds,
+    string $currentUserId = ''
 ): bool {
+    $actorId = trim($currentUserId) !== '' ? trim($currentUserId) : (string) (trim((string) ($currentUserId ?? $userId ?? $user['id'] ?? '')));
+    $requesterId = trim((string) ($woRow['requester_user_id'] ?? $woRow['requester_id'] ?? $woRow['created_by'] ?? ''));
+    if ($actorId !== '' && $requesterId !== '' && hash_equals($actorId, $requesterId)) {
+        return true;
+    }
     if (!$canUpdateWorkOrder) {
         return false;
     }
@@ -686,6 +697,13 @@ $pdo->beginTransaction();
             if (!$woRow) {
                 throw new RuntimeException('ไม่พบใบแจ้งซ่อม');
             }
+
+        if ($isExecReadOnly || !can_edit_work_order_row($woRow, $canUpdateWorkOrder, $hasAllBranches, $allowedBranchIds, (string) (trim((string) ($currentUserId ?? $userId ?? $user['id'] ?? ''))))) {
+            throw new RuntimeException('ไม่มีสิทธิ์อัปเดตสถานะใบแจ้งซ่อมรายการนี้หรืออยู่นอกขอบเขตสาขาที่ได้รับสิทธิ์');
+        }
+        if (strtolower(trim((string) ($woRow['status'] ?? ''))) === 'closed' && !in_array('system_admin', array_map('strtolower', (array) ($woRoleCodes ?? [])), true)) {
+            throw new RuntimeException('ใบแจ้งซ่อมที่ปิดงานแล้วไม่สามารถเปลี่ยนสถานะซ้ำได้');
+        }
 
             $oldStatus = (string) $woRow['status'];
             $extraSet = '';
@@ -1262,7 +1280,8 @@ if ($isExecutiveView):
 ?>
 <div class="p-3 bg-white border-bottom" id="execSummaryPanel">
     <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
-        <div>
+        <?php if ($__isStaffOrExec): ?>
+<div>
             <span class="badge text-bg-dark me-2">Executive Summary</span>
             <span class="fw-semibold">สรุปภาพรวมใบแจ้งซ่อมสำหรับผู้บริหาร</span>
         </div>
@@ -1295,6 +1314,7 @@ if ($isExecutiveView):
                                 <?php $donutOffset += $segLen; ?>
                             <?php endforeach; ?>
                         <?php endif; ?>
+<?php endif; ?>
                     </svg>
                     <div class="position-absolute text-center lh-sm">
                         <div class="fw-bold fs-6"><?= number_format($execTotalCount) ?></div>
@@ -1576,7 +1596,7 @@ $pctDone = (int) round((($statusCounts['completed'] + $statusCounts['closed']) /
                   </td>
                   <td><span class="badge bg-primary"><?= h($statusOptions[$stKey] ?? $stKey) ?></span></td>
                   <td>
-<?php if (!$isExecReadOnly && can_edit_work_order_row($wo, $canUpdateWorkOrder, $hasAllBranches, $allowedBranchIds)): ?>
+<?php if (!$isExecReadOnly && can_edit_work_order_row($wo, $canUpdateWorkOrder, $hasAllBranches, $allowedBranchIds, (string) (trim((string) ($currentUserId ?? $userId ?? $user['id'] ?? ''))))): ?>
                     <form method="post" action="/work_orders.php<?= $returnFilterQuery ? '?' . h(http_build_query($returnFilterQuery)) : '' ?>" id="statusForm_<?= h($wid) ?>" class="d-flex gap-1 status-update-form">
                       <input type="hidden" name="csrf_token" value="<?= h(csrf_token()) ?>">
                       <input type="hidden" name="action" value="update_status">
@@ -1633,7 +1653,8 @@ $pctDone = (int) round((($statusCounts['completed'] + $statusCounts['closed']) /
     </div>
 
     <div class="card border-0 shadow-sm mt-3 mt-md-4">
-      <div class="card-header bg-white fw-bold d-flex flex-column flex-md-row justify-content-between align-items-md-center gap-2 py-3">
+      <?php if ($__isStaffOrExec): ?>
+<div class="card-header bg-white fw-bold d-flex flex-column flex-md-row justify-content-between align-items-md-center gap-2 py-3">
         <span class="text-break">ประวัติการซ่อมตามรหัสเครื่อง (อ้างอิงจากใบแจ้งซ่อมในขอบเขตสิทธิ์ของคุณ)</span>
         <form method="get" class="d-flex flex-column flex-sm-row gap-2">
           <input type="text" name="machine_code" value="<?= h($machineFilterRaw) ?>" placeholder="เช่น 001, 002, POS-02" class="form-control form-control-sm">
@@ -1643,6 +1664,7 @@ $pctDone = (int) round((($statusCounts['completed'] + $statusCounts['closed']) /
           </div>
         </form>
       </div>
+<?php endif; ?>
       <div class="card-body">
         <?php if (empty($machineHistoryGroups)): ?>
           <div class="text-muted small py-2">ไม่พบประวัติการซ่อมตามรหัสเครื่องที่ค้นหา</div>

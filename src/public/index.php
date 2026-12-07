@@ -97,6 +97,9 @@ $statusLabels = [
 
 $redisTestResult = null;
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && (string) ($_POST['action'] ?? '') === 'test_redis') {
+    if (!function_exists('can') || (!can('org.manage') && !can('settings.manage') && !can('audit.view'))) {
+        $redisTestResult = ['ok' => false, 'msg' => 'ไม่มีสิทธิ์ทดสอบระบบแคช'];
+    } else {
     verify_csrf();
     try {
         $testKey = 'cmms:health:' . $userId;
@@ -140,7 +143,8 @@ function column_exists(PDO $pdo, string $tableName, string $columnName): bool
     );
     $stmt->execute(['t' => $tableName, 'c' => $columnName]);
     return (bool) $stmt->fetchColumn();
-}
+
+    }}
 
 $pdo = db();
 $pgVersion = 'PostgreSQL 16';
@@ -175,6 +179,25 @@ $messagingSecretSet = trim(get_setting($orgId, 'line_channel_secret', env_val('L
 $lineLoginIdVal = trim(get_setting($orgId, 'line_login_channel_id', env_val('LINE_LOGIN_CHANNEL_ID', '')));
 $lineLoginSecretSet = trim(get_setting($orgId, 'line_login_channel_secret', env_val('LINE_LOGIN_CHANNEL_SECRET', ''))) !== '';
 $lineLoginReady = preg_match('/^\d+$/', $lineLoginIdVal) === 1 && $lineLoginSecretSet;
+
+
+function cmms_owner_filter_sql(PDO $pdo, string $table, string $alias, string $userId, array &$params, string $prefix = 'u'): string {
+    if ($userId === '') {
+        return ' AND 1 = 0';
+    }
+    $colPrefix = $alias !== '' ? $alias . '.' : '';
+    $conds = [];
+    $idx = 0;
+    foreach (['requester_user_id', 'requester_id', 'created_by_user_id', 'created_by', 'user_id'] as $col) {
+        if (column_exists($pdo, $table, $col)) {
+            $paramKey = ':' . $prefix . '_' . $idx;
+            $conds[] = $colPrefix . $col . '::text = ' . $paramKey;
+            $params[$paramKey] = $userId;
+            $idx++;
+        }
+    }
+    return $conds ? (' AND (' . implode(' OR ', $conds) . ')') : ' AND 1 = 0';
+}
 
 $counts = [
     'branches' => 0,
@@ -228,16 +251,16 @@ try {
             }
             if (!$hasAllBranches && column_exists($pdo, $tbl, 'branch_id')) {
                 if ($allowedBranchIds) {
-                    $ph = [];
-                    foreach ($allowedBranchIds as $i => $bid) {
-                        $k = ':b' . $i;
-                        $ph[] = $k;
-                        $params[$k] = $bid;
-                    }
-                    $sql .= ' AND branch_id IN (' . implode(',', $ph) . ')';
-                } else {
-                    $sql .= ' AND 1 = 0';
+                $ph = [];
+                foreach ($allowedBranchIds as $i => $bid) {
+                    $k = ':b' . $i;
+                    $ph[] = $k;
+                    $paramsRecent[$k] = $bid;
                 }
+                $sqlRecent .= ' AND w.branch_id IN (' . implode(',', $ph) . ')';
+            } else {
+                $sqlRecent .= cmms_owner_filter_sql($pdo, 'work_orders', 'w', (string) ($userId ?? ''), $paramsRecent, 'own_rec');
+            }
             }
             $st = $pdo->prepare($sql);
             $st->execute($params);
@@ -277,7 +300,7 @@ try {
                 }
                 $sqlDomain .= ' AND branch_id IN (' . implode(',', $ph) . ')';
             } else {
-                $sqlDomain .= ' AND 1 = 0';
+                $sqlDomain .= cmms_owner_filter_sql($pdo, 'work_orders', '', (string) ($userId ?? ''), $paramsDomain, 'own_dom');
             }
         }
         $sqlDomain .= " GROUP BY {$domainCol}";
@@ -315,7 +338,7 @@ try {
                 }
                 $sqlRecent .= ' AND w.branch_id IN (' . implode(',', $ph) . ')';
             } else {
-                $sqlRecent .= ' AND 1 = 0';
+                $sqlRecent .= cmms_owner_filter_sql($pdo, 'work_orders', 'w', (string) ($userId ?? ''), $paramsRecent, 'own_rec');
             }
         }
         $sqlRecent .= " ORDER BY {$createdExpr} DESC LIMIT 6";
@@ -518,7 +541,8 @@ try {
       </div>
     <?php endif; ?>
 
-    <div class="row g-3 mb-3 mb-md-4">
+    <?php if (function_exists('can') && (can('org.manage') || can('settings.manage') || can('audit.view'))): ?>
+<div class="row g-3 mb-3 mb-md-4">
       <div class="col-12 col-md-4">
         <div class="card border-0 shadow-sm h-100">
           <div class="card-body d-flex justify-content-between align-items-start gap-2">
@@ -556,11 +580,13 @@ try {
             <i class="fa-solid fa-layer-group fa-2x text-danger opacity-75 flex-shrink-0"></i>
           </div>
         </div>
+<?php endif; ?>
       </div>
 
       <div class="col-12 col-md-4">
         <div class="card border-0 shadow-sm h-100">
-          <div class="card-body d-flex justify-content-between align-items-start gap-2">
+          <?php if (function_exists('can') && (can('org.manage') || can('settings.manage') || can('audit.view'))): ?>
+<div class="card-body d-flex justify-content-between align-items-start gap-2">
             <div class="min-w-0">
               <div class="fw-bold text-dark mb-1">LINE Integration Status</div>
               <div class="small mb-1">
@@ -590,11 +616,13 @@ try {
             <i class="fa-brands fa-line fa-2x text-success flex-shrink-0"></i>
           </div>
         </div>
+<?php endif; ?>
       </div>
     </div>
 
     <div class="row g-2 g-md-3 mb-3 mb-md-4">
-      <div class="col-6 col-md-4 col-xl-2">
+      <?php if (function_exists('can') && (can('org.manage') || can('branches.view') || can('audit.view'))): ?>
+<div class="col-6 col-md-4 col-xl-2">
         <div class="card border-0 shadow-sm h-100">
           <div class="card-body p-3">
             <div class="d-flex justify-content-between align-items-center small text-muted mb-1 gap-1">
@@ -604,9 +632,11 @@ try {
             <div class="fs-4 fw-bold"><?= (int) $counts['branches'] ?></div>
           </div>
         </div>
+<?php endif; ?>
       </div>
 
-      <div class="col-6 col-md-4 col-xl-2">
+      <?php if (function_exists('can') && (can('org.manage') || can('users.view') || can('audit.view'))): ?>
+<div class="col-6 col-md-4 col-xl-2">
         <div class="card border-0 shadow-sm h-100">
           <div class="card-body p-3">
             <div class="d-flex justify-content-between align-items-center small text-muted mb-1 gap-1">
@@ -616,9 +646,11 @@ try {
             <div class="fs-4 fw-bold"><?= (int) $counts['users'] ?></div>
           </div>
         </div>
+<?php endif; ?>
       </div>
 
-      <div class="col-6 col-md-4 col-xl-2">
+      <?php if (function_exists('can') && (can('org.manage') || can('users.view') || can('audit.view'))): ?>
+<div class="col-6 col-md-4 col-xl-2">
         <div class="card border-0 shadow-sm h-100">
           <div class="card-body p-3">
             <div class="d-flex justify-content-between align-items-center small text-muted mb-1 gap-1">
@@ -628,6 +660,7 @@ try {
             <div class="fs-4 fw-bold"><?= (int) $counts['roles'] ?></div>
           </div>
         </div>
+<?php endif; ?>
       </div>
 
       <div class="col-6 col-md-4 col-xl-2">
@@ -694,7 +727,7 @@ try {
           </div>
           <div class="list-group list-group-flush">
             <?php if (!$recentWorkOrders): ?>
-              <div class="list-group-item text-center text-muted py-4 small">ยังไม่มีรายการใบแจ้งซ่อมในขอบเขตสาขาของคุณ</div>
+              <div class="list-group-item text-center text-muted py-4 small"><?php if (function_exists('can') && (can('org.manage') || can('work_orders.view_all') || !empty($allowedBranchIds))): ?>ยังไม่มีรายการใบแจ้งซ่อมในขอบเขตสาขาของคุณ<?php else: ?>ยังไม่มีรายการใบแจ้งซ่อมของคุณ<?php endif; ?></div>
             <?php else: ?>
               <?php foreach ($recentWorkOrders as $wo): ?>
                 <?php
@@ -723,7 +756,8 @@ try {
 
       <div class="col-12 col-lg-7">
         <div class="card border-0 shadow-sm h-100">
-          <div class="card-header bg-white fw-bold py-3">
+          <?php if (function_exists('can') && (can('audit.view') || can('org.manage'))): ?>
+<div class="card-header bg-white fw-bold py-3">
             <i class="fa-solid fa-clock-rotate-left me-1 text-secondary"></i> ประวัติการใช้งานล่าสุด (Audit Logs)
           </div>
           <div class="list-group list-group-flush">
@@ -746,6 +780,7 @@ try {
         </div>
       </div>
     </div>
+<?php endif; ?>
   </main>
 
   <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>

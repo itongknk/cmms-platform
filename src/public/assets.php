@@ -191,5 +191,6 @@ if ($historyAssetId !== '' && $orgId !== '' && isset($pdo) && $pdo instanceof PD
 <!-- ASSET_REPAIR_HISTORY_PANEL_END -->
   </div>
 </main>
+<script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
 </body>
 </html>

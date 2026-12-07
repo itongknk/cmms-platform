@@ -179,17 +179,20 @@ function notify_requester_line(
 ): array {
     $lineUserId = trim((string) $requesterLineUserId);
     if ($lineUserId === '') {
-        return ['ok' => false, 'skipped' => true, 'http' => 0, 'error' => 'ผู้แจ้งยังไม่ได้ผูกบัญชี LINE'];
+        return ['ok' => false, 'skipped' => true, 'http' => 0, 'error' => 'No requester LINE user ID'];
+    }
+
+    if (function_exists('cmms_fetch_user_line_notify_row') && function_exists('cmms_user_can_receive_line_notify')) {
+        $uRow = cmms_fetch_user_line_notify_row($orgId, null, $lineUserId);
+        if ($uRow !== null && !cmms_user_can_receive_line_notify($uRow)) {
+            return ['ok' => false, 'skipped' => true, 'http' => 0, 'error' => 'User line notification disabled or inactive'];
+        }
     }
 
     return line_push_message($orgId, $lineUserId, [
         ['type' => 'text', 'text' => $textMessage],
     ]);
 }
-
-/**
- * ค้นหา LINE User ID ของผู้ใช้งานจาก user_id แล้วส่งข้อความแจ้งเตือนกลับ
- */
 function notify_user_by_id_line(
     string $orgId,
     ?string $userId,
@@ -197,21 +200,34 @@ function notify_user_by_id_line(
 ): array {
     $uid = trim((string) $userId);
     if ($uid === '') {
-        return ['ok' => false, 'skipped' => true, 'http' => 0, 'error' => 'ไม่ระบุรหัสผู้ใช้งาน'];
+        return ['ok' => false, 'skipped' => true, 'http' => 0, 'error' => 'Empty user ID'];
+    }
+
+    if (function_exists('cmms_fetch_user_line_notify_row') && function_exists('cmms_user_can_receive_line_notify')) {
+        $uRow = cmms_fetch_user_line_notify_row($orgId, $uid, null);
+        if ($uRow === null) {
+            return ['ok' => false, 'skipped' => true, 'http' => 0, 'error' => 'User not found'];
+        }
+        if (!cmms_user_can_receive_line_notify($uRow)) {
+            return ['ok' => false, 'skipped' => true, 'http' => 0, 'error' => 'User line notification disabled or inactive'];
+        }
+        $lineUserId = trim((string) ($uRow['line_user_id'] ?? ''));
+        if ($lineUserId === '') {
+            return ['ok' => false, 'skipped' => true, 'http' => 0, 'error' => 'No LINE user ID'];
+        }
+        return line_push_message($orgId, $lineUserId, [
+            ['type' => 'text', 'text' => $textMessage],
+        ]);
     }
 
     $stmt = db()->prepare(
         'SELECT line_user_id FROM users WHERE id = :id AND organization_id = :org AND deleted_at IS NULL LIMIT 1'
     );
-    $stmt->execute(['id' => $uid, 'org' => $orgId]);
+    $stmt->execute([':id' => $uid, ':org' => $orgId]);
     $lineUserId = (string) ($stmt->fetchColumn() ?: '');
 
     return notify_requester_line($orgId, $lineUserId, $textMessage);
 }
-
-/**
- * สร้างข้อความแจ้งผู้แจ้งซ่อมเมื่อเปิดใบงานใหม่สำเร็จ
- */
 function build_requester_wo_created_message(array $woData): string
 {
     $woNo     = (string) ($woData['wo_number'] ?? '-');
@@ -321,6 +337,7 @@ function notify_assignee_users_by_domain_branch(
                 WHERE u.organization_id = :org_id
                   AND u.deleted_at IS NULL
                   AND COALESCE(LOWER(u.status), 'active') = 'active'
+                  AND COALESCE(u.line_notify_enabled, TRUE) = TRUE
                   AND u.line_user_id IS NOT NULL
                   AND TRIM(u.line_user_id) <> ''
                   AND (
@@ -366,4 +383,96 @@ function notify_assignee_users_by_domain_branch(
     }
 
     return $results;
+}
+
+function cmms_fetch_user_line_notify_row(string $orgId, ?string $userId = null, ?string $lineUserId = null): ?array {
+    $uid = trim((string) $userId);
+    $lid = trim((string) $lineUserId);
+    if ($uid === '' && $lid === '') {
+        return null;
+    }
+
+    try {
+        $pdo = db();
+        $colStmt = $pdo->prepare(
+            "SELECT 1 FROM information_schema.columns
+             WHERE table_schema = 'public' AND table_name = 'users' AND column_name = 'line_notify_enabled' LIMIT 1"
+        );
+        $colStmt->execute();
+        $hasNotifyCol = (bool) $colStmt->fetchColumn();
+        $notifyExpr = $hasNotifyCol ? 'COALESCE(u.line_notify_enabled, TRUE)' : 'TRUE';
+
+        if ($uid !== '') {
+            $stmt = $pdo->prepare(
+                "SELECT u.id, u.status, u.line_user_id, {$notifyExpr} AS line_notify_enabled
+                 FROM users u
+                 WHERE u.id = :uid AND u.organization_id = :org AND u.deleted_at IS NULL
+                 LIMIT 1"
+            );
+            $stmt->execute([':uid' => $uid, ':org' => $orgId]);
+        } else {
+            $stmt = $pdo->prepare(
+                "SELECT u.id, u.status, u.line_user_id, {$notifyExpr} AS line_notify_enabled
+                 FROM users u
+                 WHERE u.line_user_id = :lid AND u.organization_id = :org AND u.deleted_at IS NULL
+                 ORDER BY CASE WHEN LOWER(COALESCE(u.status, '')) = 'active' THEN 0 ELSE 1 END, u.created_at DESC
+                 LIMIT 1"
+            );
+            $stmt->execute([':lid' => $lid, ':org' => $orgId]);
+        }
+
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        return is_array($row) ? $row : null;
+    } catch (Throwable $e) {
+        return null;
+    }
+}
+
+function cmms_user_can_receive_line_notify(array $uRow): bool {
+    $lineUserId = trim((string) ($uRow['line_user_id'] ?? ''));
+    if ($lineUserId === '') {
+        return false;
+    }
+    $status = strtolower(trim((string) ($uRow['status'] ?? 'active')));
+    if ($status !== '' && $status !== 'active') {
+        return false;
+    }
+    if (array_key_exists('line_notify_enabled', $uRow) && $uRow['line_notify_enabled'] !== null && $uRow['line_notify_enabled'] !== '') {
+        if (is_bool($uRow['line_notify_enabled'])) {
+            return $uRow['line_notify_enabled'];
+        }
+        $v = strtolower(trim((string) $uRow['line_notify_enabled']));
+        return in_array($v, ['1', 't', 'true', 'yes', 'on'], true);
+    }
+    return true;
+}
+
+function send_line_notify_to_user(string $orgId, string $targetUserId, string $textMessage): array {
+    $textMessage = trim($textMessage);
+    if ($textMessage === '') {
+        return ['ok' => false, 'skipped' => true, 'reason' => 'empty_message'];
+    }
+    $hasNotifyCol = false;
+    try {
+        $colStmt = db()->prepare("SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'users' AND column_name = 'line_notify_enabled' LIMIT 1");
+        $colStmt->execute();
+        $hasNotifyCol = (bool) $colStmt->fetchColumn();
+    } catch (Throwable $e) {
+        $hasNotifyCol = false;
+    }
+
+    $selectNotify = $hasNotifyCol ? 'line_notify_enabled' : 'TRUE AS line_notify_enabled';
+    $stmt = db()->prepare("SELECT id, username, status, line_user_id, {$selectNotify} FROM users WHERE id = :uid AND organization_id = :org_id AND deleted_at IS NULL LIMIT 1");
+    $stmt->execute(['uid' => $targetUserId, 'org_id' => $orgId]);
+    $row = $stmt->fetch();
+    if (!$row) {
+        return ['ok' => false, 'skipped' => true, 'reason' => 'user_not_found'];
+    }
+    if (!cmms_user_can_receive_line_notify($row)) {
+        return ['ok' => false, 'skipped' => true, 'reason' => 'notify_disabled_or_unlinked'];
+    }
+
+    return line_push_message($orgId, (string) $row['line_user_id'], [
+        ['type' => 'text', 'text' => $textMessage],
+    ]);
 }

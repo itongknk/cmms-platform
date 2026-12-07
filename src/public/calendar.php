@@ -66,6 +66,43 @@ if (!($pdo instanceof PDO)) {
     ]);
 }
 
+
+$calRoleCodes = [];
+foreach (['role', 'user_role', 'role_code'] as $rk) {
+    if (!empty($_SESSION[$rk]) && is_string($_SESSION[$rk])) {
+        $calRoleCodes[] = strtolower(trim($_SESSION[$rk]));
+    }
+}
+foreach (['roles', 'role_codes', 'user_roles'] as $rArrKey) {
+    if (!empty($_SESSION[$rArrKey]) && is_array($_SESSION[$rArrKey])) {
+        foreach ($_SESSION[$rArrKey] as $rv) {
+            if (is_string($rv) && trim($rv) !== '') {
+                $calRoleCodes[] = strtolower(trim($rv));
+            }
+        }
+    }
+}
+if (!empty($_SESSION['cmms_user']) && is_array($_SESSION['cmms_user'])) {
+    foreach (['role', 'user_role', 'role_code'] as $uk) {
+        if (!empty($_SESSION['cmms_user'][$uk]) && is_string($_SESSION['cmms_user'][$uk])) {
+            $calRoleCodes[] = strtolower(trim($_SESSION['cmms_user'][$uk]));
+        }
+    }
+    if (!empty($_SESSION['cmms_user']['role_codes']) && is_array($_SESSION['cmms_user']['role_codes'])) {
+        foreach ($_SESSION['cmms_user']['role_codes'] as $urv) {
+            if (is_string($urv) && trim($urv) !== '') {
+                $calRoleCodes[] = strtolower(trim($urv));
+            }
+        }
+    }
+}
+$calRoleCodes = array_values(array_unique($calRoleCodes));
+$calExecRoles = ['executive', 'exec', 'director', 'ceo', 'gm', 'general_manager', 'vp'];
+$calManageRoles = ['system_admin', 'admin', 'super_admin', 'central_maint_mgr', 'regional_manager', 'branch_manager', 'department_head', 'it_technician', 'general_technician', 'technician'];
+$isCalExec = (bool) array_intersect($calRoleCodes, $calExecRoles);
+$canManageCalendar = (bool) array_intersect($calRoleCodes, $calManageRoles) || (function_exists('has_permission') && ((bool) has_permission('calendar.manage') || (bool) has_permission('work_orders.execute')));
+$canViewExecCalendar = $isCalExec || $canManageCalendar;
+
 $viewMode = in_array(($_GET['view'] ?? 'month') ?? 'month', ['day', 'week', 'month'], true) ? (string) ($_GET['view'] ?? 'month') : 'month';
 $refDateRaw = (string) ($_GET['date'] ?? date('Y-m-d'));
 $refTs = strtotime($refDateRaw) ?: time();
@@ -80,6 +117,9 @@ $flashMessage = '';
 $flashError = '';
 
 if (strtoupper((string) ($_SERVER['REQUEST_METHOD'] ?? 'GET')) === 'POST' && ($_POST['action'] ?? '') === 'add_event') {
+    if (!$canManageCalendar) {
+        $flashError = 'ไม่มีสิทธิ์เพิ่มหรือแก้ไขรายการในปฏิทินงานส่วนกลาง';
+    } else {
     $title = trim((string) ($_POST['title'] ?? ''));
     $eventType = trim((string) ($_POST['event_type'] ?? 'central_task'));
     $branchId = trim((string) ($_POST['branch_id'] ?? ''));
@@ -112,7 +152,8 @@ if (strtoupper((string) ($_SERVER['REQUEST_METHOD'] ?? 'GET')) === 'POST' && ($_
             $flashError = 'บันทึกปฏิทินไม่สำเร็จ: ' . $e->getMessage();
         }
     }
-}
+
+    }}
 
 if ($viewMode === 'day') {
     $rangeStart = $refDate . ' 00:00:00';
@@ -328,11 +369,14 @@ $calExportQs = http_build_query(array_filter([
 $calPrintUrl = 'export_report.php?scope=calendar&format=print' . ($calExportQs !== '' ? '&' . $calExportQs : '');
 $calCsvUrl   = 'export_report.php?scope=calendar&format=csv' . ($calExportQs !== '' ? '&' . $calExportQs : '');
 ?>
-      <a href="<?= htmlspecialchars($calPrintUrl, ENT_QUOTES, 'UTF-8') ?>" target="_blank" class="btn btn-outline-dark btn-sm">พิมพ์รายงาน</a>
+      <?php if ($canViewExecCalendar): ?>
+<a href="<?= htmlspecialchars($calPrintUrl, ENT_QUOTES, 'UTF-8') ?>" target="_blank" class="btn btn-outline-dark btn-sm">พิมพ์รายงาน</a>
       <a href="<?= htmlspecialchars($calCsvUrl, ENT_QUOTES, 'UTF-8') ?>" class="btn btn-outline-success btn-sm">ออก CSV</a>
+<?php endif; ?>
       <a href="work_orders.php" class="btn btn-outline-primary btn-sm">ไปหน้าใบแจ้งซ่อม</a>
   </div>
 
+<?php if ($canViewExecCalendar): ?>
 <!-- CAL_EXEC_SHORTCUTS_START -->
   <div class="card border-0 shadow-sm mb-3 bg-white">
     <div class="card-body py-2 px-3 d-flex flex-wrap align-items-center justify-content-between gap-2">
@@ -350,6 +394,7 @@ $calCsvUrl   = 'export_report.php?scope=calendar&format=csv' . ($calExportQs !==
     </div>
   </div>
 <!-- CAL_EXEC_SHORTCUTS_END -->
+<?php endif; ?>
 
   <?php if ($flashMessage !== ''): ?>
     <div class="alert alert-success py-2"><?= htmlspecialchars($flashMessage) ?></div>
@@ -474,7 +519,8 @@ $calCsvUrl   = 'export_report.php?scope=calendar&format=csv' . ($calExportQs !==
       </div>
     </div>
 
-    <div class="col-lg-4">
+    <?php if ($canManageCalendar): ?>
+<div class="col-lg-4">
       <div class="card border-0 shadow-sm">
         <div class="card-header bg-white fw-semibold">+ เพิ่มงานส่วนกลาง</div>
         <div class="card-body">
@@ -529,6 +575,7 @@ $calCsvUrl   = 'export_report.php?scope=calendar&format=csv' . ($calExportQs !==
         </div>
       </div>
     </div>
+<?php endif; ?>
   </div>
 </div>
 </body>

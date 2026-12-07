@@ -387,7 +387,36 @@ redirect_org_users('success', $msgCreated);
             ]);
 
             redirect_org_users('success', "บันทึกการแก้ไขข้อมูลของ {$fullName} ({$username}) เรียบร้อยแล้ว");
-        } elseif ($action === 'toggle_user_status') {
+        } elseif ($action === 'toggle_user_line_notify') {
+    if (!can('identity.manage')) {
+        throw new RuntimeException('ไม่มีสิทธิ์จัดการการแจ้งเตือนผู้ใช้งาน');
+    }
+    $targetUserId = trim((string) ($_POST['target_user_id'] ?? ''));
+    if ($targetUserId === '') {
+        throw new InvalidArgumentException('ไม่พบผู้ใช้งานเป้าหมาย');
+    }
+    $notifyCol = cmms_resolve_user_line_notify_col($pdo);
+    if ($notifyCol === null) {
+        throw new RuntimeException('ยังไม่มีคอลัมน์เปิด/ปิดการแจ้งเตือนรายบุคคลในตาราง users');
+    }
+    $uStmt = $pdo->prepare("SELECT id, username, line_user_id, {$notifyCol} AS notify_val FROM users WHERE id = :id AND organization_id = :org_id AND deleted_at IS NULL LIMIT 1");
+    $uStmt->execute(['id' => $targetUserId, 'org_id' => $orgId]);
+    $uTarget = $uStmt->fetch();
+    if (!$uTarget) {
+        throw new RuntimeException('ไม่พบบัญชีผู้ใช้งาน');
+    }
+    if (empty($uTarget['line_user_id'])) {
+        throw new RuntimeException('ผู้ใช้งานนี้ยังไม่ได้ผูกบัญชี LINE');
+    }
+    $currEnabled = cmms_user_line_notify_is_enabled(['line_notify_enabled' => $uTarget['notify_val']]);
+    $nextEnabled = !$currEnabled;
+    $updNotify = $pdo->prepare("UPDATE users SET {$notifyCol} = :en, updated_at = NOW() WHERE id = :id");
+    $updNotify->bindValue(':en', $nextEnabled, PDO::PARAM_BOOL);
+    $updNotify->bindValue(':id', $targetUserId);
+    $updNotify->execute();
+    $stateLabel = $nextEnabled ? 'เปิดรับแจ้งเตือน LINE' : 'ปิดรับแจ้งเตือน LINE';
+    redirect_org_users('success', "{$stateLabel} ของ {$uTarget['username']} แล้ว");
+} elseif ($action === 'toggle_user_status') {
             if (!can('identity.manage')) {
                 throw new RuntimeException('ไม่มีสิทธิ์เปลี่ยนสถานะผู้ใช้งาน');
             }
@@ -403,7 +432,7 @@ redirect_org_users('success', $msgCreated);
                 throw new RuntimeException('ไม่พบบัญชีผู้ใช้งาน');
             }
 
-            $nextStatus = $target['status'] === 'active' ? 'suspended' : 'active';
+            $nextStatus = $target['status'] === 'active' ? 'inactive' : 'active';
             $pdo->prepare('UPDATE users SET status = :st, updated_at = NOW() WHERE id = :id')
                 ->execute(['st' => $nextStatus, 'id' => $targetUserId]);
 
@@ -435,41 +464,60 @@ $roleList = $roles->fetchAll();
 
 $usersStmt = $pdo->prepare(
     "SELECT u.id, u.username, u.status, u.line_user_id,
+            COALESCE(u.line_notify_enabled, TRUE) AS line_notify_enabled,
             e.employee_code, e.full_name, e.branch_id AS emp_branch_id,
-            (SELECT ur2.role_id::text FROM user_roles ur2 WHERE ur2.user_id = u.id LIMIT 1) AS primary_role_id,
+            COALESCE(STRING_AGG(DISTINCT r.code, ', ' ORDER BY r.code), '') AS role_codes_str,
+            COALESCE(STRING_AGG(DISTINCT COALESCE(NULLIF(r.name, ''), r.name, r.code), ', ' ORDER BY COALESCE(NULLIF(r.name, ''), r.name, r.code)), '') AS roles_label,
             CASE
-                WHEN EXISTS (
-                    SELECT 1 FROM user_branch_scopes s2
-                    WHERE s2.user_id = u.id AND s2.scope_type = 'all'
-                ) THEN 'all'
-                ELSE 'branch'
-            END AS scope_mode,
-            COALESCE(
-                (SELECT s3.branch_id::text FROM user_branch_scopes s3 WHERE s3.user_id = u.id AND s3.scope_type = 'branch' LIMIT 1),
-                e.branch_id::text,
-                ''
-            ) AS primary_branch_id,
-            COALESCE(STRING_AGG(DISTINCT r.code, ', '), '') AS role_codes_str,
-            COALESCE(STRING_AGG(DISTINCT r.name, ', '), '-') AS roles_label,
-            CASE
-                WHEN EXISTS (
-                    SELECT 1 FROM user_branch_scopes s
-                    WHERE s.user_id = u.id AND s.scope_type = 'all'
-                ) THEN 'ทุกสาขา (ส่วนกลาง)'
-                ELSE COALESCE(STRING_AGG(DISTINCT b.code || ' - ' || b.name, ', '), 'ยังไม่ระบุสาขา')
+                WHEN COALESCE(BOOL_OR(ubs.scope_type = 'all_branches'), FALSE) THEN 'ทุกสาขา'
+                WHEN COALESCE(BOOL_OR(ubs.scope_type = 'branch_group'), FALSE) THEN 'กลุ่มสาขา'
+                WHEN e.branch_id IS NOT NULL THEN 'ประจำสาขา'
+                ELSE '-'
             END AS scope_label
      FROM users u
-     LEFT JOIN employees e ON e.id = u.employee_id
+     LEFT JOIN employees e ON e.id = u.employee_id AND e.deleted_at IS NULL
      LEFT JOIN user_roles ur ON ur.user_id = u.id
      LEFT JOIN roles r ON r.id = ur.role_id
-     LEFT JOIN user_branch_scopes s ON s.user_id = u.id
-     LEFT JOIN branches b ON b.id = s.branch_id
+     LEFT JOIN user_branch_scopes ubs ON ubs.user_id = u.id
      WHERE u.organization_id = :org_id AND u.deleted_at IS NULL
-     GROUP BY u.id, u.username, u.status, u.line_user_id, e.employee_code, e.full_name, e.branch_id
+     GROUP BY u.id, u.username, u.status, u.line_user_id, u.line_notify_enabled, u.created_at,
+              e.employee_code, e.full_name, e.branch_id
      ORDER BY u.created_at DESC"
 );
 $usersStmt->execute(['org_id' => $orgId]);
 $userList = $usersStmt->fetchAll();
+?>
+<?php
+
+function cmms_resolve_user_line_notify_col(PDO $pdo): ?string {
+    static $col = false;
+    if ($col !== false) {
+        return $col;
+    }
+    foreach (['line_notify_enabled', 'notify_line_enabled', 'is_line_notify_enabled'] as $candidate) {
+        $st = $pdo->prepare("SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'users' AND column_name = :c LIMIT 1");
+        $st->execute(['c' => $candidate]);
+        if ($st->fetchColumn()) {
+            $col = $candidate;
+            return $col;
+        }
+    }
+    $col = null;
+    return null;
+}
+
+function cmms_user_line_notify_is_enabled(array $uRow): bool {
+    foreach (['line_notify_enabled', 'notify_line_enabled', 'is_line_notify_enabled'] as $k) {
+        if (array_key_exists($k, $uRow) && $uRow[$k] !== null && $uRow[$k] !== '') {
+            if (is_bool($uRow[$k])) {
+                return $uRow[$k];
+            }
+            $v = strtolower(trim((string) $uRow[$k]));
+            return in_array($v, ['1', 't', 'true', 'yes', 'on'], true);
+        }
+    }
+    return true;
+}
 ?>
 <!doctype html>
 <html lang="th">
@@ -672,6 +720,17 @@ $userList = $usersStmt->fetchAll();
                     <?php else: ?>
                       <span class="badge bg-light text-muted border">ยังไม่ผูก LINE</span>
                     <?php endif; ?>
+<?php if (can('identity.manage') && !empty($uRow['line_user_id'])): ?>
+  <?php $lineNotifyOn = cmms_user_line_notify_is_enabled($uRow); ?>
+  <form method="post" class="d-inline ms-1">
+    <input type="hidden" name="csrf_token" value="<?= h(csrf_token()) ?>">
+    <input type="hidden" name="action" value="toggle_user_line_notify">
+    <input type="hidden" name="target_user_id" value="<?= h((string) $uRow['id']) ?>">
+    <button type="submit" class="btn btn-sm <?= $lineNotifyOn ? 'btn-outline-primary' : 'btn-outline-secondary' ?>" title="สลับการแจ้งเตือน LINE รายบุคคล">
+      <?= $lineNotifyOn ? 'แจ้งเตือน: เปิด' : 'แจ้งเตือน: ปิด' ?>
+    </button>
+  </form>
+<?php endif; ?>
                   </div>
                   <div class="d-flex flex-wrap gap-2">
                     <?php if (can('identity.manage') && (string) $uRow['id'] !== (string) $user['id']): ?>
@@ -748,6 +807,17 @@ $userList = $usersStmt->fetchAll();
                       <?php else: ?>
                         <span class="badge bg-light text-muted border">ยังไม่ผูก</span>
                       <?php endif; ?>
+<?php if (can('identity.manage') && !empty($uRow['line_user_id'])): ?>
+  <?php $lineNotifyOn = cmms_user_line_notify_is_enabled($uRow); ?>
+  <form method="post" class="d-inline ms-1">
+    <input type="hidden" name="csrf_token" value="<?= h(csrf_token()) ?>">
+    <input type="hidden" name="action" value="toggle_user_line_notify">
+    <input type="hidden" name="target_user_id" value="<?= h((string) $uRow['id']) ?>">
+    <button type="submit" class="btn btn-sm <?= $lineNotifyOn ? 'btn-outline-primary' : 'btn-outline-secondary' ?>" title="สลับการแจ้งเตือน LINE รายบุคคล">
+      <?= $lineNotifyOn ? 'แจ้งเตือน: เปิด' : 'แจ้งเตือน: ปิด' ?>
+    </button>
+  </form>
+<?php endif; ?>
                     </td>
                     <td>
                       <?php if (can('identity.manage') && (string) $uRow['id'] !== (string) $user['id']): ?>
