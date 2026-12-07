@@ -349,32 +349,20 @@ function can_edit_work_order_row(
     array $allowedBranchIds,
     string $currentUserId = ''
 ): bool {
-    $actorId = trim($currentUserId) !== '' ? trim($currentUserId) : (string) (trim((string) ($currentUserId ?? $userId ?? $user['id'] ?? '')));
+    $actorId = trim((string) $currentUserId);
     $requesterId = trim((string) ($woRow['requester_user_id'] ?? $woRow['requester_id'] ?? $woRow['created_by'] ?? ''));
-    if ($actorId !== '' && $requesterId !== '' && hash_equals($actorId, $requesterId)) {
+    $woStatus = strtolower(trim((string) ($woRow['status'] ?? '')));
+    $hasStaffOrBranchAccess = (bool) $canUpdateWorkOrder && (
+        (bool) $hasAllBranches
+        || (trim((string) ($woRow['branch_id'] ?? '')) !== '' && in_array(trim((string) ($woRow['branch_id'] ?? '')), (array) $allowedBranchIds, true))
+    );
+    if ($hasStaffOrBranchAccess) {
         return true;
     }
-    if (!$canUpdateWorkOrder) {
-        return false;
-    }
-    if ($hasAllBranches) {
+    if ($actorId !== '' && $requesterId !== '' && hash_equals($actorId, $requesterId) && $woStatus === 'submitted') {
         return true;
     }
-    $woBranchId = trim((string) ($woRow['branch_id'] ?? ''));
-    return $woBranchId !== '' && in_array($woBranchId, $allowedBranchIds, true);
-}
-    $params = ['org' => $orgId];
-$placeholders = [];
-if (!empty($allowedBranchIds) && is_array($allowedBranchIds)) {
-    foreach (array_values($allowedBranchIds) as $idx => $bid) {
-        $bidStr = trim((string) $bid);
-        if ($bidStr === '') {
-            continue;
-        }
-        $key = ':b' . $idx;
-        $placeholders[] = $key;
-        $params[$key] = $bidStr;
-    }
+    return false;
 }
 
 if ($hasAllBranches) {
@@ -682,7 +670,79 @@ $pdo->beginTransaction();
                 'msg'  => "สร้างใบแจ้งซ่อม {$woNumber} เรียบร้อยแล้ว — {$lineNotifySummary}",
             ];
             redirect_self_wo($returnFilterQuery);
-        } elseif ($action === 'update_status') {
+        } elseif ($action === 'accept_work_order') {
+    $woId = (int) ($_POST['work_order_id'] ?? $_POST['id'] ?? 0);
+    if ($woId <= 0) {
+        $flashError = 'ไม่พบรหัสใบแจ้งซ่อมที่ต้องการรับงาน';
+    } elseif ($isExecReadOnly || !$canUpdateWorkOrder) {
+        $flashError = 'ไม่มีสิทธิ์กดรับงานใบแจ้งซ่อม';
+    } else {
+        try {
+            $actorUserId = trim((string) ($currentUserId ?? $userId ?? $user['id'] ?? ''));
+            $actorEmpId  = trim((string) ($user['employee_id'] ?? $currentEmployeeId ?? ''));
+            $stmt = $pdo->prepare('SELECT * FROM work_orders WHERE id = :id LIMIT 1');
+            $stmt->execute([':id' => $woId]);
+            $woRow = $stmt->fetch(PDO::FETCH_ASSOC);
+            if (!$woRow) {
+                throw new RuntimeException('ไม่พบใบแจ้งซ่อมที่ต้องการรับงาน');
+            }
+            $woBranchId = trim((string) ($woRow['branch_id'] ?? ''));
+            if (!$hasAllBranches && ($woBranchId === '' || !in_array($woBranchId, (array) $allowedBranchIds, true))) {
+                throw new RuntimeException('ใบแจ้งซ่อมอยู่นอกขอบเขตสาขาที่ได้รับสิทธิ์');
+            }
+            $curStatus = strtolower(trim((string) ($woRow['status'] ?? '')));
+            $curAssignee = trim((string) ($woRow['assigned_user_id'] ?? $woRow['assigned_to'] ?? ''));
+            if (!in_array($curStatus, ['submitted', 'assigned'], true) || $curAssignee !== '') {
+                throw new RuntimeException('ใบแจ้งซ่อมนี้ถูกดำเนินการหรือมีผู้รับงานแล้ว');
+            }
+
+            $colsStmt = $pdo->query('SHOW COLUMNS FROM work_orders');
+            $existingCols = [];
+            if ($colsStmt) {
+                foreach ($colsStmt->fetchAll(PDO::FETCH_ASSOC) as $cRow) {
+                    if (!empty($cRow['Field'])) {
+                        $existingCols[(string) $cRow['Field']] = true;
+                    }
+                }
+            }
+
+            $setParts = ["status = 'in_progress'"];
+            $params = [':id' => $woId];
+            if (isset($existingCols['assigned_user_id']) && $actorUserId !== '') {
+                $setParts[] = 'assigned_user_id = :assigned_user_id';
+                $params[':assigned_user_id'] = $actorUserId;
+            }
+            if (isset($existingCols['assigned_employee_id']) && $actorEmpId !== '') {
+                $setParts[] = 'assigned_employee_id = :assigned_employee_id';
+                $params[':assigned_employee_id'] = $actorEmpId;
+            }
+            if (isset($existingCols['assigned_at'])) {
+                $setParts[] = 'assigned_at = COALESCE(assigned_at, NOW())';
+            }
+            if (isset($existingCols['started_at'])) {
+                $setParts[] = 'started_at = COALESCE(started_at, NOW())';
+            }
+            if (isset($existingCols['updated_at'])) {
+                $setParts[] = 'updated_at = NOW()';
+            }
+
+            $pdo->beginTransaction();
+            $upd = $pdo->prepare('UPDATE work_orders SET ' . implode(', ', $setParts) . ' WHERE id = :id');
+            $upd->execute($params);
+            $pdo->commit();
+            $flashSuccess = 'รับงานใบแจ้งซ่อม #' . $woId . ' และเปลี่ยนสถานะเป็นกำลังดำเนินการเรียบร้อยแล้ว';
+        } catch (Throwable $e) {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            $flashError = $e->getMessage();
+        }
+    }
+    $qs = !empty($returnFilterQuery) ? '?' . http_build_query($returnFilterQuery) : '';
+    header('Location: /work_orders.php' . $qs);
+    exit;
+}
+if ($action === 'update_status') {
             $woId = trim((string) ($_POST['wo_id'] ?? ''));
             $newStatus = strtolower(trim((string) ($_POST['status'] ?? '')));
             if (!isset($statusOptions[$newStatus])) {
@@ -1596,6 +1656,23 @@ $pctDone = (int) round((($statusCounts['completed'] + $statusCounts['closed']) /
                   </td>
                   <td><span class="badge bg-primary"><?= h($statusOptions[$stKey] ?? $stKey) ?></span></td>
                   <td>
+<?php
+$__woSt = strtolower(trim((string) ($wo['status'] ?? '')));
+$__woAssignee = trim((string) ($wo['assigned_user_id'] ?? $wo['assigned_to'] ?? ''));
+$__woBranch = trim((string) ($wo['branch_id'] ?? ''));
+$__canClaimWo = !$isExecReadOnly && (bool) $canUpdateWorkOrder
+    && ($hasAllBranches || ($__woBranch !== '' && in_array($__woBranch, (array) $allowedBranchIds, true)))
+    && in_array($__woSt, ['submitted', 'assigned'], true)
+    && $__woAssignee === '';
+?>
+<?php if ($__canClaimWo): ?>
+    <form method="post" action="/work_orders.php<?= !empty($returnFilterQuery) ? '?' . h(http_build_query($returnFilterQuery)) : '' ?>" class="d-inline me-1">
+        <input type="hidden" name="csrf_token" value="<?= h(csrf_token()) ?>">
+        <input type="hidden" name="action" value="accept_work_order">
+        <input type="hidden" name="work_order_id" value="<?= h($wid) ?>">
+        <button type="submit" class="btn btn-sm btn-success">รับงาน</button>
+    </form>
+<?php endif; ?>
 <?php if (!$isExecReadOnly && can_edit_work_order_row($wo, $canUpdateWorkOrder, $hasAllBranches, $allowedBranchIds, (string) (trim((string) ($currentUserId ?? $userId ?? $user['id'] ?? ''))))): ?>
                     <form method="post" action="/work_orders.php<?= $returnFilterQuery ? '?' . h(http_build_query($returnFilterQuery)) : '' ?>" id="statusForm_<?= h($wid) ?>" class="d-flex gap-1 status-update-form">
                       <input type="hidden" name="csrf_token" value="<?= h(csrf_token()) ?>">
