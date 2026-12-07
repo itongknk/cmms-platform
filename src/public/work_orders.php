@@ -671,16 +671,16 @@ $pdo->beginTransaction();
             ];
             redirect_self_wo($returnFilterQuery);
         } elseif ($action === 'accept_work_order') {
-    $woId = (int) ($_POST['work_order_id'] ?? $_POST['id'] ?? 0);
-    if ($woId <= 0) {
-        $flashError = 'ไม่พบรหัสใบแจ้งซ่อมที่ต้องการรับงาน';
+    $woId = trim((string) ($_POST['work_order_id'] ?? $_POST['id'] ?? ''));
+    if ($woId === '') {
+        $_SESSION['wo_flash'] = ['type' => 'danger', 'msg' => 'ไม่พบรหัสใบแจ้งซ่อมที่ต้องการรับงาน'];
     } elseif ($isExecReadOnly || !$canUpdateWorkOrder) {
-        $flashError = 'ไม่มีสิทธิ์กดรับงานใบแจ้งซ่อม';
+        $_SESSION['wo_flash'] = ['type' => 'danger', 'msg' => 'ไม่มีสิทธิ์กดรับงานใบแจ้งซ่อม'];
     } else {
         try {
             $actorUserId = trim((string) ($currentUserId ?? $userId ?? $user['id'] ?? ''));
             $actorEmpId  = trim((string) ($user['employee_id'] ?? $currentEmployeeId ?? ''));
-            $stmt = $pdo->prepare('SELECT * FROM work_orders WHERE id = :id LIMIT 1');
+            $stmt = $pdo->prepare('SELECT * FROM work_orders WHERE id::text = :id LIMIT 1');
             $stmt->execute([':id' => $woId]);
             $woRow = $stmt->fetch(PDO::FETCH_ASSOC);
             if (!$woRow) {
@@ -696,18 +696,10 @@ $pdo->beginTransaction();
                 throw new RuntimeException('ใบแจ้งซ่อมนี้ถูกดำเนินการหรือมีผู้รับงานแล้ว');
             }
 
-            $colsStmt = $pdo->query('SHOW COLUMNS FROM work_orders');
-            $existingCols = [];
-            if ($colsStmt) {
-                foreach ($colsStmt->fetchAll(PDO::FETCH_ASSOC) as $cRow) {
-                    if (!empty($cRow['Field'])) {
-                        $existingCols[(string) $cRow['Field']] = true;
-                    }
-                }
-            }
+            $existingCols = table_exists_wo($pdo, 'work_orders') ? get_columns_wo($pdo, 'work_orders') : [];
 
             $setParts = ["status = 'in_progress'"];
-            $params = [':id' => $woId];
+            $params = [':id' => (string) $woRow['id']];
             if (isset($existingCols['assigned_user_id']) && $actorUserId !== '') {
                 $setParts[] = 'assigned_user_id = :assigned_user_id';
                 $params[':assigned_user_id'] = $actorUserId;
@@ -727,57 +719,8 @@ $pdo->beginTransaction();
             }
 
             $pdo->beginTransaction();
-            $upd = $pdo->prepare('UPDATE work_orders SET ' . implode(', ', $setParts) . ' WHERE id = :id');
+            $upd = $pdo->prepare('UPDATE work_orders SET ' . implode(', ', $setParts) . ' WHERE id::text = :id');
             $upd->execute($params);
-            $pdo->commit();
-            $flashSuccess = 'รับงานใบแจ้งซ่อม #' . $woId . ' และเปลี่ยนสถานะเป็นกำลังดำเนินการเรียบร้อยแล้ว';
-        } catch (Throwable $e) {
-            if ($pdo->inTransaction()) {
-                $pdo->rollBack();
-            }
-            $flashError = $e->getMessage();
-        }
-    }
-    $qs = !empty($returnFilterQuery) ? '?' . http_build_query($returnFilterQuery) : '';
-    header('Location: /work_orders.php' . $qs);
-    exit;
-}
-if ($action === 'update_status') {
-            $woId = trim((string) ($_POST['wo_id'] ?? ''));
-            $newStatus = strtolower(trim((string) ($_POST['status'] ?? '')));
-            if (!isset($statusOptions[$newStatus])) {
-                throw new RuntimeException('สถานะที่เลือกไม่ถูกต้อง');
-            }
-
-            $curStmt = $pdo->prepare(
-                'SELECT id, wo_number, requester_user_id, branch_id, service_domain, wo_type, title, status FROM work_orders WHERE id = :id AND organization_id = :org AND deleted_at IS NULL'
-            );
-            $curStmt->execute(['id' => $woId, 'org' => $orgId]);
-            $woRow = $curStmt->fetch();
-            if (!$woRow) {
-                throw new RuntimeException('ไม่พบใบแจ้งซ่อม');
-            }
-
-        if ($isExecReadOnly || !can_edit_work_order_row($woRow, $canUpdateWorkOrder, $hasAllBranches, $allowedBranchIds, (string) (trim((string) ($currentUserId ?? $userId ?? $user['id'] ?? ''))))) {
-            throw new RuntimeException('ไม่มีสิทธิ์อัปเดตสถานะใบแจ้งซ่อมรายการนี้หรืออยู่นอกขอบเขตสาขาที่ได้รับสิทธิ์');
-        }
-        if (strtolower(trim((string) ($woRow['status'] ?? ''))) === 'closed' && !in_array('system_admin', array_map('strtolower', (array) ($woRoleCodes ?? [])), true)) {
-            throw new RuntimeException('ใบแจ้งซ่อมที่ปิดงานแล้วไม่สามารถเปลี่ยนสถานะซ้ำได้');
-        }
-
-            $oldStatus = (string) $woRow['status'];
-            $extraSet = '';
-            if ($newStatus === 'in_progress') {
-                $extraSet = ', started_at = COALESCE(started_at, NOW())';
-            } elseif ($newStatus === 'completed') {
-                $extraSet = ', completed_at = COALESCE(completed_at, NOW())';
-            } elseif ($newStatus === 'closed') {
-                $extraSet = ', closed_at = COALESCE(closed_at, NOW())';
-            }
-
-            $pdo->beginTransaction();
-            $pdo->prepare("UPDATE work_orders SET status = :st, updated_at = NOW(){$extraSet} WHERE id = :id")
-                ->execute(['st' => $newStatus, 'id' => $woId]);
 
             if (table_exists_wo($pdo, 'work_order_status_logs')) {
                 $logCols = get_columns_wo($pdo, 'work_order_status_logs');
@@ -786,52 +729,196 @@ if ($action === 'update_status') {
                         'INSERT INTO work_order_status_logs (work_order_id, from_status, to_status, changed_by, comment)
                          VALUES (:wo_id, :from_st, :to_st, :uid, :note)'
                     )->execute([
-                        'wo_id'   => $woId,
-                        'from_st' => $oldStatus,
-                        'to_st'   => $newStatus,
-                        'uid'     => $userId !== '' ? $userId : null,
-                        'note'    => "อัปเดตสถานะโดย {$actorName}",
+                        'wo_id'   => (string) $woRow['id'],
+                        'from_st' => $curStatus !== '' ? $curStatus : 'submitted',
+                        'to_st'   => 'in_progress',
+                        'uid'     => $actorUserId !== '' ? $actorUserId : null,
+                        'note'    => "รับงานโดย {$actorName}",
                     ]);
                 }
             }
             $pdo->commit();
 
-            write_audit($orgId, (string) $woRow['branch_id'], $userId !== '' ? $userId : null, 'work_order.status_changed', 'work_orders', $woId, ['status' => $oldStatus], ['status' => $newStatus]);
-
-            $statusLabel = $statusOptions[$newStatus] ?? $newStatus;
-            $statusMsg = "🔄 อัปเดตสถานะ {$woRow['wo_number']}\n"
-                . "หัวข้อ: {$woRow['title']}\n"
-                . "สถานะ: {$statusLabel}\n"
-                . "ผู้ดำเนินการ: {$actorName}";
-            notify_work_order_to_line_groups($orgId, (string) $woRow['branch_id'], (string) $woRow['service_domain'], $statusMsg);
-            if (function_exists('notify_assignee_users_by_domain_branch')) {
-        $requesterUid = trim((string)($requesterUid ?? ($woRow['requester_id'] ?? $woRow['requester_uid'] ?? $woRow['user_id'] ?? $woRow['created_by'] ?? '')));
-                $skipIds = array_values(array_filter([$requesterUid, $userId], static fn($v) => is_string($v) && $v !== ''));
-                notify_assignee_users_by_domain_branch($orgId, (string) $woRow['branch_id'], (string) $woRow['service_domain'], $statusMsg, $skipIds);
-            }
-
-            $requesterUid = (string) ($woRow['requester_user_id'] ?? '');
-            if ($requesterUid !== '' && function_exists('notify_user_by_id_line')) {
-                $baseUrl = detect_public_base_url_wo();
-                $reqStatusMsg = function_exists('build_requester_wo_status_message')
-                    ? build_requester_wo_status_message([
-                        'wo_number'    => (string) $woRow['wo_number'],
-                        'title'        => (string) $woRow['title'],
-                        'status_label' => $statusLabel,
-                        'actor_name'   => $actorName,
-                        'detail_url'   => $baseUrl . '/work_orders.php',
-                    ])
-                    : $statusMsg;
-                notify_user_by_id_line($orgId, $requesterUid, $reqStatusMsg);
-            }
-
             $_SESSION['wo_flash'] = [
                 'type' => 'success',
-                'msg'  => "อัปเดตสถานะใบแจ้งซ่อม {$woRow['wo_number']} เป็น {$statusLabel} เรียบร้อยแล้ว",
+                'msg'  => 'รับงานใบแจ้งซ่อม ' . (string) ($woRow['wo_number'] ?? $woId) . ' โดย ' . $actorName . ' และเปลี่ยนสถานะเป็นกำลังซ่อม (In Progress) เรียบร้อยแล้ว',
             ];
-            redirect_self_wo($returnFilterQuery);
+        } catch (Throwable $e) {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            $_SESSION['wo_flash'] = ['type' => 'danger', 'msg' => $e->getMessage()];
         }
-    } catch (Throwable $e) {
+    }
+    redirect_self_wo($returnFilterQuery);
+}
+
+if ($action === 'update_status') {
+    $woId = trim((string) ($_POST['wo_id'] ?? ''));
+    $newStatus = strtolower(trim((string) ($_POST['status'] ?? '')));
+    $rawCost = trim((string) ($_POST['total_cost'] ?? ''));
+    $repairNote = trim((string) ($_POST['repair_note'] ?? ''));
+
+    if (!isset($statusOptions[$newStatus])) {
+        throw new RuntimeException('สถานะที่เลือกไม่ถูกต้อง');
+    }
+
+    $hasCostInput = ($rawCost !== '');
+    $parsedCost = 0.0;
+    if ($hasCostInput) {
+        if (!is_numeric($rawCost) || (float) $rawCost < 0) {
+            throw new RuntimeException('ค่าซ่อมต้องเป็นตัวเลขที่ไม่ติดลบ');
+        }
+        $parsedCost = round((float) $rawCost, 2);
+    }
+
+    $curStmt = $pdo->prepare(
+        'SELECT * FROM work_orders WHERE id::text = :id AND organization_id::text = :org AND deleted_at IS NULL LIMIT 1'
+    );
+    $curStmt->execute(['id' => $woId, 'org' => $orgId]);
+    $woRow = $curStmt->fetch(PDO::FETCH_ASSOC);
+    if (!$woRow) {
+        throw new RuntimeException('ไม่พบใบแจ้งซ่อม');
+    }
+
+    if ($isExecReadOnly || !can_edit_work_order_row($woRow, $canUpdateWorkOrder, $hasAllBranches, $allowedBranchIds, (string) (trim((string) ($currentUserId ?? $userId ?? $user['id'] ?? ''))))) {
+        throw new RuntimeException('ไม่มีสิทธิ์อัปเดตสถานะใบแจ้งซ่อมรายการนี้หรืออยู่นอกขอบเขตสาขาที่ได้รับสิทธิ์');
+    }
+    if (strtolower(trim((string) ($woRow['status'] ?? ''))) === 'closed' && !in_array('system_admin', array_map('strtolower', (array) ($woRoleCodes ?? [])), true)) {
+        throw new RuntimeException('ใบแจ้งซ่อมที่ปิดงานแล้วไม่สามารถเปลี่ยนสถานะซ้ำได้');
+    }
+
+    $woCols = table_exists_wo($pdo, 'work_orders') ? get_columns_wo($pdo, 'work_orders') : [];
+    $oldStatus = (string) ($woRow['status'] ?? 'submitted');
+    $setClauses = ['status = :st', 'updated_at = NOW()'];
+    $updParams = [
+        'st' => $newStatus,
+        'id' => (string) $woRow['id'],
+    ];
+
+    if ($newStatus === 'in_progress' && isset($woCols['started_at'])) {
+        $setClauses[] = 'started_at = COALESCE(started_at, NOW())';
+    } elseif ($newStatus === 'completed' && isset($woCols['completed_at'])) {
+        $setClauses[] = 'completed_at = COALESCE(completed_at, NOW())';
+    } elseif ($newStatus === 'closed' && isset($woCols['closed_at'])) {
+        $setClauses[] = 'closed_at = COALESCE(closed_at, NOW())';
+    }
+
+    if ($hasCostInput) {
+        foreach (['total_cost', 'repair_cost', 'actual_cost', 'cost'] as $costCol) {
+            if (isset($woCols[$costCol])) {
+                $paramKey = 'cost_' . $costCol;
+                $setClauses[] = "{$costCol} = :{$paramKey}";
+                $updParams[$paramKey] = $parsedCost;
+            }
+        }
+    }
+
+    if ($repairNote !== '') {
+        foreach (['repair_note', 'resolution_note', 'work_note', 'remarks'] as $noteCol) {
+            if (isset($woCols[$noteCol])) {
+                $paramKey = 'note_' . $noteCol;
+                $setClauses[] = "{$noteCol} = :{$paramKey}";
+                $updParams[$paramKey] = $repairNote;
+            }
+        }
+    }
+
+    $logParts = ["อัปเดตสถานะโดย {$actorName}"];
+    if ($hasCostInput) {
+        $logParts[] = 'ค่าซ่อม: ' . number_format($parsedCost, 2) . ' บาท';
+    }
+    if ($repairNote !== '') {
+        $logParts[] = "รายละเอียด/อะไหล่: {$repairNote}";
+    }
+    $combinedLogNote = implode(' | ', $logParts);
+
+    $pdo->beginTransaction();
+    $pdo->prepare('UPDATE work_orders SET ' . implode(', ', $setClauses) . ' WHERE id::text = :id')
+        ->execute($updParams);
+
+    if (table_exists_wo($pdo, 'work_order_status_logs')) {
+        $logCols = get_columns_wo($pdo, 'work_order_status_logs');
+        if (isset($logCols['to_status'])) {
+            $insLogSql = 'INSERT INTO work_order_status_logs (work_order_id, from_status, to_status, changed_by, comment';
+            $insLogVals = 'VALUES (:wo_id, :from_st, :to_st, :uid, :note';
+            $logParams = [
+                'wo_id'   => (string) $woRow['id'],
+                'from_st' => $oldStatus,
+                'to_st'   => $newStatus,
+                'uid'     => $userId !== '' ? $userId : null,
+                'note'    => $combinedLogNote,
+            ];
+            if (isset($logCols['total_cost']) && $hasCostInput) {
+                $insLogSql .= ', total_cost';
+                $insLogVals .= ', :log_cost';
+                $logParams['log_cost'] = $parsedCost;
+            }
+            $insLogSql .= ') ' . $insLogVals . ')';
+            $pdo->prepare($insLogSql)->execute($logParams);
+        }
+    }
+    $pdo->commit();
+
+    write_audit(
+        $orgId,
+        (string) $woRow['branch_id'],
+        $userId !== '' ? $userId : null,
+        'work_order.status_changed',
+        'work_orders',
+        (string) $woRow['id'],
+        ['status' => $oldStatus],
+        array_filter([
+            'status'      => $newStatus,
+            'total_cost'  => $hasCostInput ? $parsedCost : null,
+            'repair_note' => $repairNote !== '' ? $repairNote : null,
+        ], static fn($v) => $v !== null)
+    );
+
+    $statusLabel = $statusOptions[$newStatus] ?? $newStatus;
+    $statusMsg = "🔄 อัปเดตสถานะ {$woRow['wo_number']}\n"
+        . "หัวข้อ: {$woRow['title']}\n"
+        . "สถานะ: {$statusLabel}\n"
+        . ($hasCostInput ? "ค่าซ่อม: " . number_format($parsedCost, 2) . " บาท\n" : '')
+        . ($repairNote !== '' ? "รายละเอียด/อะไหล่: {$repairNote}\n" : '')
+        . "ผู้ดำเนินการ: {$actorName}";
+    notify_work_order_to_line_groups($orgId, (string) $woRow['branch_id'], (string) $woRow['service_domain'], $statusMsg);
+    if (function_exists('notify_assignee_users_by_domain_branch')) {
+        $requesterUid = trim((string)($requesterUid ?? ($woRow['requester_id'] ?? $woRow['requester_uid'] ?? $woRow['user_id'] ?? $woRow['created_by'] ?? '')));
+        $skipIds = array_values(array_filter([$requesterUid, $userId], static fn($v) => is_string($v) && $v !== ''));
+        notify_assignee_users_by_domain_branch($orgId, (string) $woRow['branch_id'], (string) $woRow['service_domain'], $statusMsg, $skipIds);
+    }
+
+    $requesterUid = (string) ($woRow['requester_user_id'] ?? '');
+    if ($requesterUid !== '' && function_exists('notify_user_by_id_line')) {
+        $baseUrl = detect_public_base_url_wo();
+        $reqStatusMsg = function_exists('build_requester_wo_status_message')
+            ? build_requester_wo_status_message([
+                'wo_number'    => (string) $woRow['wo_number'],
+                'title'        => (string) $woRow['title'],
+                'status_label' => $statusLabel,
+                'actor_name'   => $actorName,
+                'detail_url'   => $baseUrl . '/work_orders.php',
+            ])
+            : $statusMsg;
+        notify_user_by_id_line($orgId, $requesterUid, $reqStatusMsg);
+    }
+
+    $flashParts = ["อัปเดตสถานะใบแจ้งซ่อม {$woRow['wo_number']} เป็น {$statusLabel} เรียบร้อยแล้ว"];
+    if ($hasCostInput) {
+        $flashParts[] = 'ค่าซ่อม ' . number_format($parsedCost, 2) . ' บาท';
+    }
+    if ($repairNote !== '') {
+        $flashParts[] = "หมายเหตุ: {$repairNote}";
+    }
+
+    $_SESSION['wo_flash'] = [
+        'type' => 'success',
+        'msg'  => implode(' — ', $flashParts),
+    ];
+    redirect_self_wo($returnFilterQuery);
+}
+} catch (Throwable $e) {
         if ($pdo->inTransaction()) {
             $pdo->rollBack();
         }
@@ -848,11 +935,14 @@ $filterQuery = trim((string) ($_GET['q'] ?? ''));
 
 $listSql = "SELECT wo.id, wo.wo_number, wo.branch_id, wo.requester_user_id, wo.service_domain, wo.priority, wo.status, wo.title, wo.description, wo.created_at,
                    b.code AS branch_code, b.name AS branch_name,
-                   COALESCE(e.full_name, u.username, '-') AS requester_name
+                   COALESCE(e.full_name, u.username, '-') AS requester_name,
+                   COALESCE(ae.full_name, au.username, '') AS assignee_name
             FROM work_orders wo
             LEFT JOIN branches b ON b.id = wo.branch_id
             LEFT JOIN users u ON u.id = wo.requester_user_id
             LEFT JOIN employees e ON e.id = u.employee_id
+            LEFT JOIN users au ON au.id = wo.assigned_user_id
+            LEFT JOIN employees ae ON ae.id = au.employee_id
             WHERE wo.organization_id = :org AND wo.deleted_at IS NULL";
 $listParams = ['org' => $orgId];
 
@@ -1658,7 +1748,7 @@ $pctDone = (int) round((($statusCounts['completed'] + $statusCounts['closed']) /
                       </div>
                     <?php endif; ?>
                   </td>
-                  <td><span class="badge bg-primary"><?= h($statusOptions[$stKey] ?? $stKey) ?></span></td>
+                  <td><span class="badge bg-primary"><?= h($statusOptions[$stKey] ?? $stKey) ?></span><?php if (!empty($wo['assignee_name'])): ?><div class="small text-success fw-semibold mt-1"><i class="fa-solid fa-user-check me-1"></i>รับงานแล้ว: <?= h((string) $wo['assignee_name']) ?></div><?php endif; ?></td>
                   <td>
 <?php
 $__woSt = strtolower(trim((string) ($wo['status'] ?? '')));

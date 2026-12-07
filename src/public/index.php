@@ -77,7 +77,7 @@ if ($isExecutiveView && isset($pdo) && $pdo instanceof PDO) {
 // EXEC_VIEW_LOGIC_END
 require_once __DIR__ . '/includes/bootstrap.php';
 if (!function_exists('cmms_idx_table_exists')) {
-    function cmms_idx_cmms_idx_table_exists(PDO $pdo, string $tableName): bool
+    function cmms_idx_table_exists(PDO $pdo, string $tableName): bool
     {
         $stmt = $pdo->prepare(
             "SELECT EXISTS (
@@ -91,7 +91,7 @@ if (!function_exists('cmms_idx_table_exists')) {
 }
 
 if (!function_exists('cmms_idx_column_exists')) {
-    function cmms_idx_cmms_idx_column_exists(PDO $pdo, string $tableName, string $columnName): bool
+    function cmms_idx_column_exists(PDO $pdo, string $tableName, string $columnName): bool
     {
         $stmt = $pdo->prepare(
             "SELECT EXISTS (
