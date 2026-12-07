@@ -200,78 +200,60 @@ function cmms_owner_filter_sql(PDO $pdo, string $table, string $alias, string $u
 }
 
 $counts = [
-    'branches' => 0,
-    'users' => 0,
-    'roles' => 0,
-    'assets' => 0,
-    'vehicles' => 0,
-    'work_orders' => 0,
-];
+            'branches'    => 0,
+            'users'       => 0,
+            'roles'       => 0,
+            'assets'      => 0,
+            'vehicles'    => 0,
+            'work_orders' => 0,
+        ];
+        try {
+            $effOrgId = $orgId !== '' ? $orgId : (string) ($user['organization_id'] ?? '');
+            $isAdminScope = $hasAllBranches
+                || (function_exists('can') && (can('org.manage') || can('work_orders.view_all') || can('branches.view')));
 
-try {
-    if (table_exists($pdo, 'branches')) {
-        if ($hasAllBranches) {
-            $s = $pdo->prepare('SELECT COUNT(*) FROM branches WHERE organization_id = :org AND deleted_at IS NULL');
-            $s->execute(['org' => $orgId]);
-            $counts['branches'] = (int) $s->fetchColumn();
-        } elseif ($allowedBranchIds) {
-            $ph = [];
-            $params = ['org' => $orgId];
-            foreach ($allowedBranchIds as $i => $bid) {
-                $k = ':b' . $i;
-                $ph[] = $k;
-                $params[$k] = $bid;
-            }
-            $s = $pdo->prepare(
-                'SELECT COUNT(*) FROM branches WHERE organization_id = :org AND deleted_at IS NULL AND id IN (' . implode(',', $ph) . ')'
-            );
-            $s->execute($params);
-            $counts['branches'] = (int) $s->fetchColumn();
-        }
-    }
-
-    if (table_exists($pdo, 'users')) {
-        $s = $pdo->prepare('SELECT COUNT(*) FROM users WHERE organization_id = :org AND deleted_at IS NULL');
-        $s->execute(['org' => $orgId]);
-        $counts['users'] = (int) $s->fetchColumn();
-    }
-
-    if (table_exists($pdo, 'roles')) {
-        $s = $pdo->prepare('SELECT COUNT(*) FROM roles WHERE organization_id = :org');
-        $s->execute(['org' => $orgId]);
-        $counts['roles'] = (int) $s->fetchColumn();
-    }
-
-    foreach (['assets', 'vehicles', 'work_orders'] as $tbl) {
-        if (table_exists($pdo, $tbl)) {
-            $sql = "SELECT COUNT(*) FROM {$tbl} WHERE organization_id = :org";
-            $params = ['org' => $orgId];
-            if (column_exists($pdo, $tbl, 'deleted_at')) {
-                $sql .= ' AND deleted_at IS NULL';
-            }
-            if (!$hasAllBranches && column_exists($pdo, $tbl, 'branch_id')) {
-                if ($allowedBranchIds) {
-                $ph = [];
-                foreach ($allowedBranchIds as $i => $bid) {
-                    $k = ':b' . $i;
-                    $ph[] = $k;
-                    $paramsRecent[$k] = $bid;
+            foreach (['branches', 'users', 'roles', 'assets', 'vehicles', 'work_orders'] as $tbl) {
+                if (!table_exists($pdo, $tbl)) {
+                    $counts[$tbl] = 0;
+                    continue;
                 }
-                $sqlRecent .= ' AND (w.branch_id IN (' . implode(',', $ph) . ') OR w.requester_user_id = :uid_owner)'; $paramsRecent[':uid_owner'] = (string) ($userId ?? '');
-        // รวมใบแจ้งซ่อมที่ผู้ใช้ปัจจุบันเป็นผู้สร้างด้วย
-            } else {
-                $sqlRecent .= cmms_owner_filter_sql($pdo, 'work_orders', 'w', (string) ($userId ?? ''), $paramsRecent, 'own_rec');
+                $sql = "SELECT COUNT(*) FROM {$tbl} WHERE 1=1";
+                $params = [];
+                if ($effOrgId !== '' && column_exists($pdo, $tbl, 'organization_id')) {
+                    $sql .= " AND organization_id = :org";
+                    $params[':org'] = $effOrgId;
+                }
+                if (column_exists($pdo, $tbl, 'deleted_at')) {
+                    $sql .= " AND deleted_at IS NULL";
+                }
+                if (!$isAdminScope && column_exists($pdo, $tbl, 'branch_id')) {
+                    if (!empty($allowedBranchIds)) {
+                        $ph = [];
+                        foreach ($allowedBranchIds as $idxBr => $bid) {
+                            $kBr = ":br_{$tbl}_{$idxBr}";
+                            $ph[] = $kBr;
+                            $params[$kBr] = $bid;
+                        }
+                        if ($tbl === 'work_orders' && column_exists($pdo, 'work_orders', 'requester_user_id')) {
+                            $sql .= " AND (branch_id IN (" . implode(',', $ph) . ") OR requester_user_id = :uid_owner_{$tbl})";
+                            $params[":uid_owner_{$tbl}"] = (string) ($userId ?? '');
+                        } else {
+                            $sql .= " AND branch_id IN (" . implode(',', $ph) . ")";
+                        }
+                    } elseif ($tbl === 'work_orders' && column_exists($pdo, 'work_orders', 'requester_user_id')) {
+                        $sql .= " AND requester_user_id = :uid_owner_{$tbl}";
+                        $params[":uid_owner_{$tbl}"] = (string) ($userId ?? '');
+                    } else {
+                        $sql .= " AND 1=0";
+                    }
+                }
+                $st = $pdo->prepare($sql);
+                $st->execute($params);
+                $counts[$tbl] = (int) $st->fetchColumn();
             }
-            }
-            $st = $pdo->prepare($sql);
-            $st->execute($params);
-            $counts[$tbl] = (int) $st->fetchColumn();
+        } catch (Throwable $e) {
+            // คงค่าเริ่มต้นหาก schema บางส่วนยังไม่พร้อม
         }
-    }
-} catch (Throwable $e) {
-    // คงค่าเริ่มต้นหาก schema บางส่วนยังไม่พร้อม
-}
-
 $domains = [
     'it' => ['label' => 'IT & POS', 'icon' => 'fa-laptop-code', 'color' => 'primary', 'count' => 0],
     'facility' => ['label' => 'Facility / อาคาร', 'icon' => 'fa-building-shield', 'color' => 'info', 'count' => 0],
