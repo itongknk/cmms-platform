@@ -9,7 +9,12 @@ if (session_status() !== PHP_SESSION_ACTIVE) {
 }
 
 $pdo = null;
-foreach ([__DIR__ . '/../config/db.php', __DIR__ . '/../includes/db.php', __DIR__ . '/includes/db.php'] as $dbCandidate) {
+foreach ([
+    __DIR__ . '/includes/db.php',
+    __DIR__ . '/../includes/db.php',
+    __DIR__ . '/../../includes/db.php',
+    __DIR__ . '/../../config/db.php',
+] as $dbCandidate) {
     if (is_file($dbCandidate)) {
         require_once $dbCandidate;
         if (isset($pdo) && $pdo instanceof PDO) {
@@ -23,254 +28,262 @@ foreach ([__DIR__ . '/../config/db.php', __DIR__ . '/../includes/db.php', __DIR_
 }
 
 if (!($pdo instanceof PDO)) {
-    foreach ([__DIR__ . '/../../.env', '/var/www/html/.env'] as $ef) {
-        if (is_file($ef)) {
-            foreach (file($ef, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) as $ln) {
-                $ln = trim($ln);
-                if ($ln === '' || str_starts_with($ln, '#') || !str_contains($ln, '=')) {
-                    continue;
-                }
-                [$ek, $ev] = explode('=', $ln, 2);
-                $ek = trim($ek);
-                $ev = trim($ev, " \t\n\r\0\x0B\"'");
-                if (getenv($ek) === false || getenv($ek) === '') {
-                    putenv("{$ek}={$ev}");
-                    $_ENV[$ek] = $ev;
-                    $_SERVER[$ek] = $ev;
-                }
-            }
-        }
+    $host = getenv('DB_HOST') ?: (getenv('POSTGRES_HOST') ?: 'postgres');
+    $port = getenv('DB_PORT') ?: (getenv('POSTGRES_PORT') ?: '5432');
+    $db   = getenv('DB_DATABASE') ?: (getenv('DB_NAME') ?: (getenv('POSTGRES_DB') ?: 'cmmsdb'));
+    $user = getenv('DB_USERNAME') ?: (getenv('DB_USER') ?: (getenv('POSTGRES_USER') ?: 'tong'));
+    $pass = getenv('DB_PASSWORD') ?: (getenv('DB_PASS') ?: (getenv('POSTGRES_PASSWORD') ?: ''));
+    try {
+        $pdo = new PDO(
+            "pgsql:host={$host};port={$port};dbname={$db}",
+            $user,
+            $pass,
+            [
+                PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+                PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+            ]
+        );
+    } catch (Throwable $e) {
+        $pdo = null;
     }
-
-    $pick = static function (array $ks, string $d = ''): string {
-        foreach ($ks as $k) {
-            foreach ([getenv($k), $_ENV[$k] ?? null, $_SERVER[$k] ?? null] as $cand) {
-                if (is_string($cand) && $cand !== '') {
-                    return $cand;
-                }
-            }
-        }
-        return $d;
-    };
-
-    $host = $pick(['DB_HOST', 'POSTGRES_HOST'], 'postgres');
-    $port = $pick(['DB_PORT', 'POSTGRES_PORT'], '5432');
-    $db   = $pick(['DB_NAME', 'POSTGRES_DB'], 'cmmsdb');
-    $user = $pick(['DB_USER', 'POSTGRES_USER'], 'tong');
-    $pass = $pick(['DB_PASS', 'DB_PASSWORD', 'POSTGRES_PASSWORD'], '');
-    $dsn  = "pgsql:host={$host};port={$port};dbname={$db}";
-    $pdo  = new PDO($dsn, $user, $pass, [
-        PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
-        PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
-    ]);
 }
 
-$scope = in_array(($_GET['scope'] ?? 'work_orders'), ['work_orders', 'calendar'], true) ? (string) $_GET['scope'] : 'work_orders';
-$format = in_array(($_GET['format'] ?? 'csv'), ['csv', 'print'], true) ? (string) $_GET['format'] : 'csv';
-$viewMode = trim((string) ($_GET['view_mode'] ?? ''));
-$calView = in_array(($_GET['view'] ?? 'month'), ['day', 'week', 'month'], true) ? (string) $_GET['view'] : 'month';
-$refDateRaw = (string) ($_GET['date'] ?? date('Y-m-d'));
-$refTs = strtotime($refDateRaw) ?: time();
-$refDate = date('Y-m-d', $refTs);
-$branchFilter = trim((string) ($_GET['branch_id'] ?? ''));
-$domainFilter = trim((string) ($_GET['domain'] ?? ($_GET['category'] ?? '')));
-$statusFilter = trim((string) ($_GET['status'] ?? ''));
-$priorityFilter = trim((string) ($_GET['priority'] ?? ''));
-$searchQuery = trim((string) ($_GET['q'] ?? ''));
+function hExp($v): string {
+    return htmlspecialchars((string)($v ?? ''), ENT_QUOTES, 'UTF-8');
+}
+
+function fmtShortDt($val): string {
+    $s = trim((string)($val ?? ''));
+    if ($s === '') {
+        return '';
+    }
+    $clean = preg_replace('/(\.\d+)?([+-]\d{2}(:\d{2})?|Z)$/i', '', $s);
+    $ts = strtotime((string)$clean);
+    return $ts !== false ? date('Y-m-d H:i', $ts) : $s;
+}
+
+$scope    = (string)($_GET['scope'] ?? 'calendar');
+$format   = in_array((string)($_GET['format'] ?? 'print'), ['print', 'csv'], true) ? (string)$_GET['format'] : 'print';
+$view     = (string)($_GET['view'] ?? 'month');
+$dateRef  = (string)($_GET['date'] ?? date('Y-m-d'));
+$branchId = trim((string)($_GET['branch_id'] ?? ''));
+$category = trim((string)($_GET['category'] ?? ''));
+$status   = trim((string)($_GET['status'] ?? ''));
+$q        = trim((string)($_GET['q'] ?? ''));
 
 $rows = [];
-$reportTitle = $scope === 'calendar' ? 'รายงานปฏิทินงานและกำหนดการ' : 'รายงานใบแจ้งซ่อม';
+$dbError = '';
 
-if ($scope === 'work_orders') {
-    $stmt = $pdo->query("
-        SELECT
-            COALESCE(wo.wo_number, wo.id::text) AS ref_code,
-            COALESCE(b.name, 'ไม่ระบุสาขา') AS branch_name,
-            COALESCE(NULLIF(wo.service_domain::text, ''), NULLIF(wo.wo_type::text, ''), '-') AS category_name,
-            COALESCE(wo.title, '-') AS title,
-            COALESCE(wo.priority::text, 'normal') AS priority,
-            COALESCE(wo.status::text, 'submitted') AS status,
-            COALESCE(wo.due_at::text, '-') AS date_info,
-            COALESCE(wo.created_at::text, '-') AS created_at
-        FROM work_orders wo
-        LEFT JOIN branches b ON b.id = wo.branch_id
-        WHERE wo.deleted_at IS NULL
-        ORDER BY wo.created_at DESC
-    ");
-    foreach ($stmt->fetchAll() as $r) {
-        $st = strtolower((string) ($r['status'] ?? ''));
-        if ($viewMode === 'pending' && in_array($st, ['completed', 'closed', 'cancelled'], true)) {
-            continue;
+if ($pdo instanceof PDO) {
+    try {
+        $woSql = "SELECT
+                    COALESCE(NULLIF(TRIM(wo.wo_number), ''), 'WO-' || wo.id::text) AS code,
+                    COALESCE(b.name, '') AS branch_name,
+                    COALESCE(NULLIF(TRIM(wo.service_domain), ''), NULLIF(TRIM(wo.wo_type), ''), 'งานซ่อม') AS category,
+                    COALESCE(NULLIF(TRIM(wo.title), ''), COALESCE(NULLIF(TRIM(wo.description), ''), '')) AS title,
+                    COALESCE(NULLIF(TRIM(wo.priority), ''), 'normal') AS priority,
+                    COALESCE(NULLIF(TRIM(wo.status), ''), '') AS status,
+                    COALESCE(wo.due_at, wo.started_at, wo.created_at) AS due_at,
+                    wo.branch_id AS branch_id
+                FROM work_orders wo
+                LEFT JOIN branches b ON b.id = wo.branch_id
+                WHERE wo.deleted_at IS NULL";
+        $woParams = [];
+
+        if ($branchId !== '' && strtolower($branchId) !== 'all' && ctype_digit($branchId)) {
+            $woSql .= " AND wo.branch_id = :branch_id";
+            $woParams[':branch_id'] = (int)$branchId;
         }
-        if ($statusFilter !== '' && strcasecmp($st, $statusFilter) !== 0) {
-            continue;
+        if ($category !== '' && strtolower($category) !== 'all') {
+            $woSql .= " AND (LOWER(COALESCE(wo.service_domain, '')) = LOWER(:category) OR LOWER(COALESCE(wo.wo_type, '')) = LOWER(:category2))";
+            $woParams[':category'] = $category;
+            $woParams[':category2'] = $category;
         }
-        if ($priorityFilter !== '' && strcasecmp((string) ($r['priority'] ?? ''), $priorityFilter) !== 0) {
-            continue;
+        if ($status !== '' && strtolower($status) !== 'all') {
+            $woSql .= " AND LOWER(COALESCE(wo.status, '')) = LOWER(:status)";
+            $woParams[':status'] = $status;
         }
-        if ($domainFilter !== '' && strcasecmp((string) ($r['category_name'] ?? ''), $domainFilter) !== 0) {
-            continue;
+        if ($q !== '') {
+            $woSql .= " AND (COALESCE(wo.wo_number, '') ILIKE :q OR COALESCE(wo.title, '') ILIKE :q OR COALESCE(wo.description, '') ILIKE :q OR COALESCE(b.name, '') ILIKE :q)";
+            $woParams[':q'] = '%' . $q . '%';
         }
-        if ($searchQuery !== '') {
-            $hay = mb_strtolower((string) ($r['ref_code'] ?? '') . ' ' . (string) ($r['title'] ?? '') . ' ' . (string) ($r['branch_name'] ?? ''));
-            if (mb_strpos($hay, mb_strtolower($searchQuery)) === false) {
-                continue;
-            }
+        $woSql .= " ORDER BY due_at DESC NULLS LAST LIMIT 200";
+        $stWo = $pdo->prepare($woSql);
+        $stWo->execute($woParams);
+        $woRows = $stWo->fetchAll(PDO::FETCH_ASSOC) ?: [];
+
+        $evSql = "SELECT
+                    COALESCE(NULLIF(TRIM(ev.assigned_label), ''), 'CAL-' || ev.id::text) AS code,
+                    COALESCE(b.name, '') AS branch_name,
+                    COALESCE(NULLIF(TRIM(ev.event_type), ''), 'ปฏิทินส่วนกลาง') AS category,
+                    COALESCE(NULLIF(TRIM(ev.title), ''), COALESCE(NULLIF(TRIM(ev.description), ''), '')) AS title,
+                    COALESCE(NULLIF(TRIM(ev.priority), ''), 'normal') AS priority,
+                    COALESCE(NULLIF(TRIM(ev.status), ''), '') AS status,
+                    COALESCE(ev.starts_at, ev.ends_at, ev.created_at) AS due_at,
+                    ev.branch_id AS branch_id
+                FROM central_calendar_events ev
+                LEFT JOIN branches b ON b.id = ev.branch_id
+                WHERE 1=1";
+        $evParams = [];
+
+        if ($branchId !== '' && strtolower($branchId) !== 'all' && ctype_digit($branchId)) {
+            $evSql .= " AND ev.branch_id = :branch_id";
+            $evParams[':branch_id'] = (int)$branchId;
         }
-        $rows[] = $r;
-    }
-} else {
-    if ($calView === 'day') {
-        $rangeStart = $refDate . ' 00:00:00';
-        $rangeEnd = $refDate . ' 23:59:59';
-    } elseif ($calView === 'week') {
-        $mondayTs = strtotime('monday this week', $refTs) ?: $refTs;
-        $sundayTs = strtotime('+6 days', $mondayTs) ?: $refTs;
-        $rangeStart = date('Y-m-d 00:00:00', $mondayTs);
-        $rangeEnd = date('Y-m-d 23:59:59', $sundayTs);
-    } else {
-        $rangeStart = date('Y-m-01 00:00:00', $refTs);
-        $rangeEnd = date('Y-m-t 23:59:59', $refTs);
-    }
-    $stmt = $pdo->prepare("
-        SELECT
-            wo.wo_number AS ref_code,
-            COALESCE(b.name, 'ไม่ระบุสาขา') AS branch_name,
-            COALESCE(NULLIF(wo.service_domain::text, ''), NULLIF(wo.wo_type::text, ''), 'work_order') AS category_name,
-            wo.title,
-            COALESCE(wo.priority::text, 'normal') AS priority,
-            CASE WHEN wo.status::text NOT IN ('completed', 'closed', 'cancelled') AND wo.due_at IS NOT NULL AND wo.due_at < NOW() THEN 'overdue' ELSE COALESCE(wo.status::text, 'submitted') END AS status,
-            COALESCE(wo.due_at, wo.started_at, wo.created_at)::text AS date_info,
-            wo.created_at::text AS created_at,
-            wo.branch_id::text AS branch_id
-        FROM work_orders wo
-        LEFT JOIN branches b ON b.id = wo.branch_id
-        WHERE wo.deleted_at IS NULL AND COALESCE(wo.due_at, wo.started_at, wo.created_at) BETWEEN :s1 AND :e1
-        UNION ALL
-        SELECT
-            UPPER(ce.event_type) AS ref_code,
-            COALESCE(b.name, 'ส่วนกลาง / ทุกสาขา') AS branch_name,
-            COALESCE(NULLIF(ce.department_code, ''), ce.event_type) AS category_name,
-            ce.title,
-            ce.priority,
-            CASE WHEN ce.status NOT IN ('completed', 'cancelled') AND ce.ends_at IS NOT NULL AND ce.ends_at < NOW() THEN 'overdue' ELSE ce.status END AS status,
-            ce.starts_at::text AS date_info,
-            ce.created_at::text AS created_at,
-            ce.branch_id::text AS branch_id
-        FROM central_calendar_events ce
-        LEFT JOIN branches b ON b.id = ce.branch_id
-        WHERE ce.starts_at BETWEEN :s2 AND :e2
-        ORDER BY date_info ASC
-    ");
-    $stmt->execute([':s1' => $rangeStart, ':e1' => $rangeEnd, ':s2' => $rangeStart, ':e2' => $rangeEnd]);
-    foreach ($stmt->fetchAll() as $ev) {
-        if ($branchFilter !== '' && (string) ($ev['branch_id'] ?? '') !== $branchFilter) {
-            continue;
+        if ($category !== '' && strtolower($category) !== 'all') {
+            $evSql .= " AND LOWER(COALESCE(ev.event_type, '')) = LOWER(:category)";
+            $evParams[':category'] = $category;
         }
-        if ($domainFilter !== '' && strcasecmp((string) ($ev['category_name'] ?? ''), $domainFilter) !== 0) {
-            continue;
+        if ($status !== '' && strtolower($status) !== 'all') {
+            $evSql .= " AND LOWER(COALESCE(ev.status, '')) = LOWER(:status)";
+            $evParams[':status'] = $status;
         }
-        if ($statusFilter !== '' && strcasecmp((string) ($ev['status'] ?? ''), $statusFilter) !== 0) {
-            continue;
+        if ($q !== '') {
+            $evSql .= " AND (COALESCE(ev.title, '') ILIKE :q OR COALESCE(ev.description, '') ILIKE :q OR COALESCE(ev.location_detail, '') ILIKE :q OR COALESCE(b.name, '') ILIKE :q)";
+            $evParams[':q'] = '%' . $q . '%';
         }
-        if ($searchQuery !== '') {
-            $hay = mb_strtolower((string) ($ev['ref_code'] ?? '') . ' ' . (string) ($ev['title'] ?? '') . ' ' . (string) ($ev['branch_name'] ?? ''));
-            if (mb_strpos($hay, mb_strtolower($searchQuery)) === false) {
-                continue;
-            }
+        $evSql .= " ORDER BY due_at DESC NULLS LAST LIMIT 200";
+        $stEv = $pdo->prepare($evSql);
+        $stEv->execute($evParams);
+        $evRows = $stEv->fetchAll(PDO::FETCH_ASSOC) ?: [];
+
+        $rows = array_merge($woRows, $evRows);
+        usort($rows, static function (array $a, array $b): int {
+            $ta = strtotime((string)($a['due_at'] ?? '')) ?: 0;
+            $tb = strtotime((string)($b['due_at'] ?? '')) ?: 0;
+            return $tb <=> $ta;
+        });
+        if (count($rows) > 300) {
+            $rows = array_slice($rows, 0, 300);
         }
-        $rows[] = $ev;
+    } catch (Throwable $e) {
+        $dbError = $e->getMessage();
+        $rows = [];
     }
 }
 
 if ($format === 'csv') {
-    $filename = 'cmms_' . $scope . '_' . date('Ymd_His') . '.csv';
+    while (ob_get_level() > 0) {
+        @ob_end_clean();
+    }
+    $filename = 'report_' . preg_replace('/[^a-zA-Z0-9_-]/', '', $scope) . '_' . date('Ymd_His') . '.csv';
     header('Content-Type: text/csv; charset=UTF-8');
     header('Content-Disposition: attachment; filename="' . $filename . '"');
-    echo "\xEF\xBB\xBF";
+    header('Pragma: no-cache');
+    header('Expires: 0');
+
     $out = fopen('php://output', 'w');
-    fputcsv($out, ['รหัส/เลขที่', 'สาขา', 'สายงาน/หมวดหมู่', 'หัวข้อ/รายการ', 'ความเร่งด่วน', 'สถานะ', 'กำหนดการ/ครบกำหนด', 'วันที่สร้าง']);
-    foreach ($rows as $r) {
+    fwrite($out, "\xEF\xBB\xBF");
+    fputcsv($out, ['#', 'รหัส/เลขที่', 'สาขา', 'สายงาน/หมวดหมู่', 'หัวข้อ/รายการ', 'ความเร่งด่วน', 'สถานะ', 'กำหนดการ/ครบกำหนด']);
+    foreach ($rows as $idx => $r) {
         fputcsv($out, [
-            $r['ref_code'] ?? '',
-            $r['branch_name'] ?? '',
-            $r['category_name'] ?? '',
-            $r['title'] ?? '',
-            $r['priority'] ?? '',
-            $r['status'] ?? '',
-            $r['date_info'] ?? '',
-            $r['created_at'] ?? '',
+            $idx + 1,
+            (string)($r['code'] ?? ''),
+            (string)($r['branch_name'] ?? ''),
+            (string)($r['category'] ?? ''),
+            (string)($r['title'] ?? ''),
+            (string)($r['priority'] ?? ''),
+            (string)($r['status'] ?? ''),
+            fmtShortDt($r['due_at'] ?? ''),
         ]);
     }
     fclose($out);
     exit;
 }
 
-function eh(string $v): string {
-    return htmlspecialchars($v, ENT_QUOTES, 'UTF-8');
-}
+$csvUrl = 'export_report.php?' . http_build_query(array_merge($_GET, ['format' => 'csv']));
+$backHref = 'calendar.php?' . http_build_query(array_filter([
+    'view' => $view,
+    'date' => $dateRef,
+    'branch_id' => $branchId,
+    'category' => $category,
+    'status' => $status,
+    'q' => $q,
+], static fn($v) => $v !== ''));
 ?>
 <!doctype html>
 <html lang="th">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title><?= eh($reportTitle) ?></title>
+  <title>รายงานปฏิทินงานและกำหนดการ</title>
   <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
   <style>
-    @page { size: A4 landscape; margin: 10mm; }
-    @media print { .no-print { display: none !important; } body { background: #fff !important; } }
+    @page { size: A4 landscape; margin: 8mm; }
+    body { background: #f8f9fa; color: #212529; }
+    .report-table th, .report-table td { padding: 6px 8px; vertical-align: top; font-size: 13px; }
+    @media print {
+      .no-print { display: none !important; }
+      body { background: #fff !important; color: #000 !important; font-size: 10.5px !important; margin: 0 !important; padding: 0 !important; }
+      .container-fluid, .py-3 { padding: 2px 4px !important; margin: 0 !important; max-width: 100% !important; width: 100% !important; }
+      .card, .shadow-sm, .border { border: none !important; box-shadow: none !important; }
+      h4, .h4 { font-size: 14px !important; margin: 0 0 2px 0 !important; }
+      .mb-3 { margin-bottom: 6px !important; }
+      table { width: 100% !important; border-collapse: collapse !important; page-break-inside: auto; }
+      thead { display: table-header-group; }
+      tr { break-inside: avoid; page-break-inside: avoid; }
+      .report-table th, .report-table td { padding: 2px 5px !important; line-height: 1.2 !important; font-size: 10px !important; }
+    }
   </style>
 </head>
-<body class="bg-light">
-<div class="container-fluid py-4 px-4">
-  <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
-    <div>
-      <h4 class="mb-0"><?= eh($reportTitle) ?></h4>
-      <small class="text-muted">ออกรายงานเมื่อ <?= eh(date('Y-m-d H:i:s')) ?> | จำนวน <?= count($rows) ?> รายการ</small>
-    </div>
-    <div class="d-flex gap-2 no-print">
-      <button type="button" onclick="window.print()" class="btn btn-primary btn-sm">พิมพ์ / บันทึก PDF</button>
-      <a href="<?= eh('?' . http_build_query(array_merge($_GET, ['format' => 'csv']))) ?>" class="btn btn-success btn-sm">ดาวน์โหลด CSV</a>
-      <a href="javascript:history.back()" class="btn btn-outline-secondary btn-sm">กลับ</a>
-    </div>
-  </div>
-  <div class="card border-0 shadow-sm">
-    <div class="table-responsive">
-      <table class="table table-bordered table-hover table-sm mb-0 align-middle">
-        <thead class="table-light">
-          <tr>
-            <th>#</th>
-            <th>รหัส/เลขที่</th>
-            <th>สาขา</th>
-            <th>สายงาน/หมวดหมู่</th>
-            <th>หัวข้อ/รายการ</th>
-            <th>ความเร่งด่วน</th>
-            <th>สถานะ</th>
-            <th>กำหนดการ/ครบกำหนด</th>
-          </tr>
-        </thead>
-        <tbody>
-          <?php if (empty($rows)): ?>
-            <tr><td colspan="8" class="text-center text-muted py-4">ไม่พบข้อมูลตามตัวกรองที่เลือก</td></tr>
-          <?php else: ?>
-            <?php foreach ($rows as $idx => $r): ?>
+<body>
+  <div class="container-fluid py-3">
+    <div class="card shadow-sm border">
+      <div class="card-body">
+        <div class="d-flex justify-content-between align-items-start gap-2 mb-3">
+          <div>
+            <h4 class="h4 mb-1">รายงานปฏิทินงานและกำหนดการ</h4>
+            <div class="text-muted small">ออกรายงานเมื่อ <?= hExp(date('Y-m-d H:i:s')) ?> | จำนวน <?= count($rows) ?> รายการ</div>
+          </div>
+          <div class="d-flex gap-2 no-print">
+            <button type="button" onclick="window.print()" class="btn btn-primary btn-sm">พิมพ์ / บันทึก PDF</button>
+            <a href="<?= hExp($csvUrl) ?>" class="btn btn-success btn-sm">ดาวน์โหลด CSV</a>
+            <a id="btnBackReport" href="<?= hExp($backHref) ?>" onclick="event.preventDefault(); var targetUrl = this.getAttribute('href'); if (window.opener && !window.opener.closed) { try { window.opener.location.href = targetUrl; window.opener.focus(); } catch (e) {} try { window.close(); } catch (e) {} setTimeout(function () { if (!window.closed) { window.location.assign(targetUrl); } }, 120); return false; } window.location.assign(targetUrl); return false;" class="btn btn-outline-secondary btn-sm">กลับ</a>
+          </div>
+        </div>
+
+        <?php if ($dbError !== ''): ?>
+          <div class="alert alert-warning py-2 small no-print">แจ้งเตือนการดึงข้อมูล: <?= hExp($dbError) ?></div>
+        <?php endif; ?>
+
+        <div class="table-responsive">
+          <table class="table table-bordered table-hover report-table mb-0">
+            <thead class="table-light">
               <tr>
-                <td><?= $idx + 1 ?></td>
-                <td class="fw-semibold"><?= eh((string) ($r['ref_code'] ?? '')) ?></td>
-                <td><?= eh((string) ($r['branch_name'] ?? '')) ?></td>
-                <td><?= eh((string) ($r['category_name'] ?? '')) ?></td>
-                <td><?= eh((string) ($r['title'] ?? '')) ?></td>
-                <td><?= eh((string) ($r['priority'] ?? '')) ?></td>
-                <td><?= eh((string) ($r['status'] ?? '')) ?></td>
-                <td><?= eh((string) ($r['date_info'] ?? '')) ?></td>
+                <th style="width: 45px;">#</th>
+                <th>รหัส/เลขที่</th>
+                <th>สาขา</th>
+                <th>สายงาน/หมวดหมู่</th>
+                <th>หัวข้อ/รายการ</th>
+                <th>ความเร่งด่วน</th>
+                <th>สถานะ</th>
+                <th>กำหนดการ/ครบกำหนด</th>
               </tr>
-            <?php endforeach; ?>
-          <?php endif; ?>
-        </tbody>
-      </table>
+            </thead>
+            <tbody>
+              <?php if (empty($rows)): ?>
+                <tr>
+                  <td colspan="8" class="text-center text-muted py-3">ไม่พบรายการตามเงื่อนไขที่เลือก</td>
+                </tr>
+              <?php else: ?>
+                <?php foreach ($rows as $i => $r): ?>
+                  <tr>
+                    <td><?= $i + 1 ?></td>
+                    <td><?= hExp($r['code'] ?? '') ?></td>
+                    <td><?= hExp($r['branch_name'] ?? '') ?></td>
+                    <td><?= hExp($r['category'] ?? '') ?></td>
+                    <td><?= hExp($r['title'] ?? '') ?></td>
+                    <td><?= hExp($r['priority'] ?? '') ?></td>
+                    <td><?= hExp($r['status'] ?? '') ?></td>
+                    <td><?= hExp(fmtShortDt($r['due_at'] ?? '')) ?></td>
+                  </tr>
+                <?php endforeach; ?>
+              <?php endif; ?>
+            </tbody>
+          </table>
+        </div>
+      </div>
     </div>
   </div>
-</div>
 </body>
 </html>
