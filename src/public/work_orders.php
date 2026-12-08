@@ -547,6 +547,52 @@ function can_edit_work_order_row(
     return false;
 }
 
+/* WO_LIVE_BRANCH_SCOPE_START */
+if ($userId !== '' && $orgId !== '') {
+    try {
+        $scopeStmt = $pdo->prepare(
+            "SELECT scope_type, branch_id FROM user_branch_scopes WHERE user_id = :uid AND organization_id = :oid"
+        );
+        $scopeStmt->execute(['uid' => $userId, 'oid' => $orgId]);
+        $scopeRows = $scopeStmt->fetchAll(PDO::FETCH_ASSOC);
+        $freshIds = array_map('strval', $allowedBranchIds);
+        $freshAll = $hasAllBranches;
+        if (!empty($scopeRows)) {
+            $freshIds = [];
+            $freshAll = false;
+            foreach ($scopeRows as $sr) {
+                $stType = strtolower(trim((string) ($sr['scope_type'] ?? '')));;
+                if ($stType === 'all_branches' || $stType === 'all') {
+                    $freshAll = true;
+                }
+                $bVal = trim((string) ($sr['branch_id'] ?? ''));
+                if ($bVal !== '' && !in_array($bVal, $freshIds, true)) {
+                    $freshIds[] = $bVal;
+                }
+            }
+        }
+        $empBrStmt = $pdo->prepare(
+            "SELECT e.branch_id FROM users u LEFT JOIN employees e ON e.id = u.employee_id AND e.deleted_at IS NULL WHERE u.id = :uid AND u.organization_id = :oid AND u.deleted_at IS NULL LIMIT 1"
+        );
+        $empBrStmt->execute(['uid' => $userId, 'oid' => $orgId]);
+        $empBrId = trim((string) ($empBrStmt->fetchColumn() ?? ''));
+        if ($empBrId !== '' && !in_array($empBrId, $freshIds, true)) {
+            $freshIds[] = $empBrId;
+        }
+        $hasAllBranches = $freshAll;
+        $allowedBranchIds = array_values(array_unique(array_filter($freshIds, static fn($v) => $v !== '')));;
+        $placeholders = [];
+        $params = ['org' => $orgId];
+        foreach ($allowedBranchIds as $idx => $bid) {
+            $ph = ':br_' . $idx;
+            $placeholders[] = $ph;
+            $params['br_' . $idx] = $bid;
+        }
+    } catch (Throwable $e) {
+        // fallback to session/user branch list
+    }
+}
+/* WO_LIVE_BRANCH_SCOPE_END */
 if ($hasAllBranches) {
     $bStmt = $pdo->prepare(
         'SELECT id, code, name FROM branches WHERE organization_id = :org AND deleted_at IS NULL ORDER BY code ASC'
@@ -619,6 +665,8 @@ $returnFilterQuery = array_filter([
     'priority'       => strtolower(trim((string) ($_GET['priority'] ?? ''))),
     'q'              => trim((string) ($_GET['q'] ?? '')),
     'machine_code'   => trim((string) ($_GET['machine_code'] ?? '')),
+        'date_from'      => (preg_match('/^\d{4}-\d{2}-\d{2}$/', trim((string) ($_GET['date_from'] ?? ''))) ? trim((string) ($_GET['date_from'] ?? '')) : ''),
+        'date_to'        => (preg_match('/^\d{4}-\d{2}-\d{2}$/', trim((string) ($_GET['date_to'] ?? ''))) ? trim((string) ($_GET['date_to'] ?? '')) : ''),
 ], static fn(string $val): bool => $val !== '');
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
@@ -1159,6 +1207,10 @@ $filterDomain = strtolower(trim((string) ($_GET['service_domain'] ?? '')));
 $filterStatus = strtolower(trim((string) ($_GET['status'] ?? '')));
 $filterPriority = strtolower(trim((string) ($_GET['priority'] ?? '')));
 $filterQuery = trim((string) ($_GET['q'] ?? ''));
+$rawDateFrom = trim((string) ($_GET['date_from'] ?? ''));
+$rawDateTo = trim((string) ($_GET['date_to'] ?? ''));
+$filterDateFrom = preg_match('/^\d{4}-\d{2}-\d{2}$/', $rawDateFrom) ? $rawDateFrom : '';
+$filterDateTo = preg_match('/^\d{4}-\d{2}-\d{2}$/', $rawDateTo) ? $rawDateTo : '';
 
 $listSql = "SELECT wo.id, wo.wo_number, wo.branch_id, wo.requester_user_id, wo.service_domain, wo.priority, wo.status, wo.title, wo.description, wo.created_at,
                    b.code AS branch_code, b.name AS branch_name,
@@ -1172,6 +1224,14 @@ $listSql = "SELECT wo.id, wo.wo_number, wo.branch_id, wo.requester_user_id, wo.s
             LEFT JOIN employees ae ON ae.id = au.employee_id
             WHERE wo.organization_id = :org AND wo.deleted_at IS NULL";
 $listParams = ['org' => $orgId];
+if ($filterDateFrom !== '') {
+    $listSql .= " AND wo.created_at::date >= :date_from";
+    $listParams[':date_from'] = $filterDateFrom;
+}
+if ($filterDateTo !== '') {
+    $listSql .= " AND wo.created_at::date <= :date_to";
+    $listParams[':date_to'] = $filterDateTo;
+}
 
 if (!$hasAllBranches && $allowedBranchIds) {
     $inPlaceholders = [];
@@ -1572,6 +1632,12 @@ foreach ($workOrders as $rowItem) {
               <?php endforeach; ?>
             </select>
           </div>
+                <div class="col-6 col-md-2">
+                    <input type="date" name="date_from" class="form-control form-control-sm" aria-label="ตั้งแต่วันที่" value="<?= h($filterDateFrom) ?>">
+                </div>
+                <div class="col-6 col-md-2">
+                    <input type="date" name="date_to" class="form-control form-control-sm" aria-label="ถึงวันที่" value="<?= h($filterDateTo) ?>">
+                </div>
 
           <div class="col-6 col-md-2">
             <select name="priority" class="form-select form-select-sm" aria-label="กรองตามความเร่งด่วน">

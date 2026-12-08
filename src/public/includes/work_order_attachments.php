@@ -24,7 +24,7 @@ function cmms_attachment_upload_dir(): string
 {
     // เก็บภายใต้ public/uploads/work_orders เพื่อให้เปิดดู/ดาวน์โหลดผ่านเว็บได้ง่าย
     // (หากต้องการความปลอดภัยสูงขึ้น สามารถเปลี่ยนไปเก็บนอก document root แล้วทำ download endpoint แทนได้)
-    return __DIR__ . '/uploads/work_orders';
+    return dirname(__DIR__) . '/uploads/work_orders';
 }
 
 function cmms_ensure_attachments_table(PDO $pdo): void

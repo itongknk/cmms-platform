@@ -293,28 +293,78 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
 
         // 4. กำหนดขอบเขตสาขา (user_branch_scopes)
-        $scopeCols = get_table_columns($pdo, 'user_branch_scopes');
-        if ($scopeCols) {
-            if (isset($scopeCols['scope_type'])) {
-                $pdo->prepare(
-                    "INSERT INTO user_branch_scopes (user_id, branch_id, scope_type)
-                     VALUES (:uid, :bid, 'branch') ON CONFLICT DO NOTHING"
-                )->execute([
-                    'uid' => $newUserId,
-                    'bid' => $formData['branch_id'],
-                ]);
-            } else {
-                $pdo->prepare(
-                    'INSERT INTO user_branch_scopes (user_id, branch_id)
-                     VALUES (:uid, :bid) ON CONFLICT DO NOTHING'
-                )->execute([
-                    'uid' => $newUserId,
-                    'bid' => $formData['branch_id'],
-                ]);
+            $scopeCols = get_table_columns($pdo, 'user_branch_scopes');
+            if ($scopeCols) {
+                $hasOrgCol = isset($scopeCols['organization_id']);
+                $hasScopeTypeCol = isset($scopeCols['scope_type']);
+                if ($hasOrgCol && $hasScopeTypeCol) {
+                    $pdo->prepare(
+                        "INSERT INTO user_branch_scopes (organization_id, user_id, branch_id, scope_type)
+                         VALUES (:oid, :uid, :bid, 'branch') ON CONFLICT DO NOTHING"
+                    )->execute([
+                        'oid' => $orgId,
+                        'uid' => $newUserId,
+                        'bid' => $formData['branch_id'],
+                    ]);
+                } elseif ($hasOrgCol) {
+                    $pdo->prepare(
+                        "INSERT INTO user_branch_scopes (organization_id, user_id, branch_id)
+                         VALUES (:oid, :uid, :bid) ON CONFLICT DO NOTHING"
+                    )->execute([
+                        'oid' => $orgId,
+                        'uid' => $newUserId,
+                        'bid' => $formData['branch_id'],
+                    ]);
+                } elseif ($hasScopeTypeCol) {
+                    $pdo->prepare(
+                        "INSERT INTO user_branch_scopes (user_id, branch_id, scope_type)
+                         VALUES (:uid, :bid, 'branch') ON CONFLICT DO NOTHING"
+                    )->execute([
+                        'uid' => $newUserId,
+                        'bid' => $formData['branch_id'],
+                    ]);
+                } else {
+                    $pdo->prepare(
+                        "INSERT INTO user_branch_scopes (user_id, branch_id)
+                         VALUES (:uid, :bid) ON CONFLICT DO NOTHING"
+                    )->execute([
+                        'uid' => $newUserId,
+                        'bid' => $formData['branch_id'],
+                    ]);
+                }
             }
-        }
 
-        $pdo->commit();
+            $pdo->commit();
+
+            /* REGISTER_LINE_NEW_USER_NOTIFY_START */
+            try {
+                if (function_exists('notify_admins_new_line_registration')) {
+                    $branchIdNewNotify = trim((string)($formData['branch_id'] ?? ''));
+                    $branchNameNewNotify = $branchIdNewNotify !== '' ? $branchIdNewNotify : 'ยังไม่ระบุสาขา';
+                    if ($branchIdNewNotify !== '' && isset($pdo) && $pdo instanceof PDO) {
+                        $stBrNew = $pdo->prepare("SELECT COALESCE(NULLIF(TRIM(name), ''), NULLIF(TRIM(code), ''), id::text) AS label FROM branches WHERE id = :bid LIMIT 1");
+                        $stBrNew->execute([':bid' => $branchIdNewNotify]);
+                        $bRowNew = $stBrNew->fetch(PDO::FETCH_ASSOC);
+                        if (!empty($bRowNew['label'])) {
+                            $branchNameNewNotify = (string)$bRowNew['label'];
+                        }
+                    }
+                    $schemeNew = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') ? 'https' : 'http';
+                    $hostNew = (string)($_SERVER['HTTP_HOST'] ?? '');
+                    $loginUrlNewNotify = $hostNew !== '' ? ($schemeNew . '://' . $hostNew . '/org_users.php') : '';
+                    notify_admins_new_line_registration(
+                        (string)$orgId,
+                        $branchIdNewNotify !== '' ? $branchIdNewNotify : null,
+                        (string)($formData['full_name'] ?? ''),
+                        (string)($empCode ?? '-'),
+                        (string)$branchNameNewNotify,
+                        $loginUrlNewNotify
+                    );
+                }
+            } catch (Throwable $newNotifyErr) {
+                error_log('register_line new user LINE notify skipped: ' . $newNotifyErr->getMessage());
+            }
+            /* REGISTER_LINE_NEW_USER_NOTIFY_END */
 
         unset($_SESSION['pending_line_profile']);
         write_audit($orgId, $formData['branch_id'], $newUserId, 'user.self_register_line', 'users', $newUserId, [], [

@@ -240,6 +240,68 @@ function cmms_owner_filter_sql(PDO $pdo, string $table, string $alias, string $u
     return $conds ? (' AND (' . implode(' OR ', $conds) . ')') : ' AND 1 = 0';
 }
 
+/* IDX_DATE_FILTER_START */
+$idxPeriodType = strtolower(trim((string) ($_GET['period_type'] ?? 'all')));
+if (!in_array($idxPeriodType, ['all', 'month', 'day', 'range'], true)) {
+    $idxPeriodType = 'all';
+}
+$idxMonthVal = trim((string) ($_GET['month'] ?? date('Y-m')));
+if (!preg_match('/^\d{4}-\d{2}$/', $idxMonthVal)) {
+    $idxMonthVal = date('Y-m');
+}
+$idxDayVal = trim((string) ($_GET['day'] ?? date('Y-m-d')));
+if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $idxDayVal)) {
+    $idxDayVal = date('Y-m-d');
+}
+$idxDateFrom = trim((string) ($_GET['date_from'] ?? date('Y-m-01')));
+if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $idxDateFrom)) {
+    $idxDateFrom = date('Y-m-01');
+}
+$idxDateTo = trim((string) ($_GET['date_to'] ?? date('Y-m-d')));
+if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $idxDateTo)) {
+    $idxDateTo = date('Y-m-d');
+}
+if ($idxDateFrom > $idxDateTo) {
+    [$idxDateFrom, $idxDateTo] = [$idxDateTo, $idxDateFrom];
+}
+$idxRangeStart = null;
+$idxRangeEndExcl = null;
+$idxPeriodLabel = 'ทั้งหมด';
+if ($idxPeriodType === 'month') {
+    $dtM = DateTimeImmutable::createFromFormat('!Y-m', $idxMonthVal);
+    if ($dtM !== false) {
+        $idxRangeStart = $dtM->format('Y-m-01 00:00:00');
+        $idxRangeEndExcl = $dtM->modify('+1 month')->format('Y-m-01 00:00:00');
+        $idxPeriodLabel = 'เดือน ' . $idxMonthVal;
+    }
+} elseif ($idxPeriodType === 'day') {
+    $dtD = DateTimeImmutable::createFromFormat('!Y-m-d', $idxDayVal);
+    if ($dtD !== false) {
+        $idxRangeStart = $dtD->format('Y-m-d 00:00:00');
+        $idxRangeEndExcl = $dtD->modify('+1 day')->format('Y-m-d 00:00:00');
+        $idxPeriodLabel = 'วันที่ ' . $idxDayVal;
+    }
+} elseif ($idxPeriodType === 'range') {
+    $dtF = DateTimeImmutable::createFromFormat('!Y-m-d', $idxDateFrom);
+    $dtT = DateTimeImmutable::createFromFormat('!Y-m-d', $idxDateTo);
+    if ($dtF !== false && $dtT !== false) {
+        $idxRangeStart = $dtF->format('Y-m-d 00:00:00');
+        $idxRangeEndExcl = $dtT->modify('+1 day')->format('Y-m-d 00:00:00');
+        $idxPeriodLabel = 'ช่วง ' . $idxDateFrom . ' ถึง ' . $idxDateTo;
+    }
+}
+$idxBuildDateSql = static function (string $colExpr, array &$params, string $prefix) use ($idxRangeStart, $idxRangeEndExcl): string {
+    if ($idxRangeStart === null || $idxRangeEndExcl === null) {
+        return '';
+    }
+    $kStart = ':' . $prefix . '_d_start';
+    $kEnd = ':' . $prefix . '_d_end';
+    $params[$kStart] = $idxRangeStart;
+    $params[$kEnd] = $idxRangeEndExcl;
+    return " AND {$colExpr} >= {$kStart} AND {$colExpr} < {$kEnd}";
+};
+/* IDX_DATE_FILTER_END */
+
 $counts = [
             'branches'    => 0,
             'users'       => 0,
@@ -288,7 +350,10 @@ $counts = [
                         $sql .= " AND 1=0";
                     }
                 }
-                $st = $pdo->prepare($sql);
+                if ($tbl === 'work_orders' && cmms_idx_column_exists($pdo, 'work_orders', 'created_at')) {
+    $sql .= $idxBuildDateSql('created_at', $params, 'cnt_wo');
+}
+$st = $pdo->prepare($sql);
                 $st->execute($params);
                 $counts[$tbl] = (int) $st->fetchColumn();
             }
@@ -781,6 +846,58 @@ try {
     </div>
 
     <div class="row g-2 g-md-3 mb-3 mb-md-4 ops-only-section">
+<!-- IDX_FILTER_BAR_START -->
+<div class="col-12 mb-2">
+  <form method="get" class="card border-0 shadow-sm">
+    <div class="card-body py-2 px-3 d-flex flex-wrap align-items-end gap-2">
+      <div>
+        <label class="form-label small text-muted mb-1">รูปแบบช่วงเวลา</label>
+        <select name="period_type" id="idxPeriodType" class="form-select form-select-sm" onchange="idxTogglePeriodInputs()">
+          <option value="all"<?= $idxPeriodType === 'all' ? ' selected' : '' ?>>ทั้งหมด</option>
+          <option value="day"<?= $idxPeriodType === 'day' ? ' selected' : '' ?>>รายวัน</option>
+          <option value="month"<?= $idxPeriodType === 'month' ? ' selected' : '' ?>>รายเดือน</option>
+          <option value="range"<?= $idxPeriodType === 'range' ? ' selected' : '' ?>>ช่วงวันที่</option>
+        </select>
+      </div>
+      <div id="idxWrapDay" style="display:<?= $idxPeriodType === 'day' ? '' : 'none' ?>">
+        <label class="form-label small text-muted mb-1">เลือกวัน</label>
+        <input type="date" name="day" class="form-control form-control-sm" value="<?= h($idxDayVal) ?>">
+      </div>
+      <div id="idxWrapMonth" style="display:<?= $idxPeriodType === 'month' ? '' : 'none' ?>">
+        <label class="form-label small text-muted mb-1">เลือกเดือน</label>
+        <input type="month" name="month" class="form-control form-control-sm" value="<?= h($idxMonthVal) ?>">
+      </div>
+      <div id="idxWrapRangeFrom" style="display:<?= $idxPeriodType === 'range' ? '' : 'none' ?>">
+        <label class="form-label small text-muted mb-1">ตั้งแต่วันที่</label>
+        <input type="date" name="date_from" class="form-control form-control-sm" value="<?= h($idxDateFrom) ?>">
+      </div>
+      <div id="idxWrapRangeTo" style="display:<?= $idxPeriodType === 'range' ? '' : 'none' ?>">
+        <label class="form-label small text-muted mb-1">ถึงวันที่</label>
+        <input type="date" name="date_to" class="form-control form-control-sm" value="<?= h($idxDateTo) ?>">
+      </div>
+      <div class="d-flex align-items-center gap-2">
+        <button type="submit" class="btn btn-sm btn-primary"><i class="fa-solid fa-filter me-1"></i>กรองข้อมูล</button>
+        <a href="index.php" class="btn btn-sm btn-outline-secondary">ล้างตัวกรอง</a>
+        <span class="badge bg-light text-dark border">ช่วงที่เลือก: <?= h($idxPeriodLabel) ?></span>
+      </div>
+    </div>
+  </form>
+</div>
+<script>
+function idxTogglePeriodInputs() {
+  var t = document.getElementById('idxPeriodType');
+  var v = t ? t.value : 'all';
+  var d = document.getElementById('idxWrapDay');
+  var m = document.getElementById('idxWrapMonth');
+  var rf = document.getElementById('idxWrapRangeFrom');
+  var rt = document.getElementById('idxWrapRangeTo');
+  if (d) d.style.display = (v === 'day') ? '' : 'none';
+  if (m) m.style.display = (v === 'month') ? '' : 'none';
+  if (rf) rf.style.display = (v === 'range') ? '' : 'none';
+  if (rt) rt.style.display = (v === 'range') ? '' : 'none';
+}
+</script>
+<!-- IDX_FILTER_BAR_END -->
       <?php if (function_exists('can') && (can('org.manage') || can('branches.view') || can('audit.view'))): ?>
 <div class="col-6 col-md-4 col-xl-2">
         <div class="card border-0 shadow-sm h-100">

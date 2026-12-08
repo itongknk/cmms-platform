@@ -387,6 +387,20 @@ redirect_org_users('success', $msgCreated);
             ]);
 
             redirect_org_users('success', "บันทึกการแก้ไขข้อมูลของ {$fullName} ({$username}) เรียบร้อยแล้ว");
+        }
+
+        $pdo->prepare('DELETE FROM user_branch_scopes WHERE user_id = :uid AND organization_id = :org_id')
+            ->execute(['uid' => $targetUserId, 'org_id' => $orgId]);
+        if ($scopeMode === 'all') {
+            $pdo->prepare(
+                "INSERT INTO user_branch_scopes (user_id, organization_id, scope_type)
+                 VALUES (:uid, :org_id, 'all_branches')"
+            )->execute(['uid' => $targetUserId, 'org_id' => $orgId]);
+        } elseif ($branchId !== '') {
+            $pdo->prepare(
+                "INSERT INTO user_branch_scopes (user_id, organization_id, branch_id, scope_type)
+                 VALUES (:uid, :org_id, :bid, 'branch')"
+            )->execute(['uid' => $targetUserId, 'org_id' => $orgId, 'bid' => $branchId]);
         } elseif ($action === 'toggle_user_line_notify') {
     if (!can('identity.manage')) {
         throw new RuntimeException('ไม่มีสิทธิ์จัดการการแจ้งเตือนผู้ใช้งาน');
@@ -466,6 +480,12 @@ $usersStmt = $pdo->prepare(
     "SELECT u.id, u.username, u.status, u.line_user_id,
             COALESCE(u.line_notify_enabled, TRUE) AS line_notify_enabled,
             e.employee_code, e.full_name, e.branch_id AS emp_branch_id,
+                COALESCE(MAX(CASE WHEN ubs.scope_type = 'branch' THEN ubs.branch_id::text END), e.branch_id::text) AS primary_branch_id,
+                CASE
+                    WHEN COALESCE(BOOL_OR(ubs.scope_type = 'all_branches'), FALSE) THEN 'all'
+                    WHEN COALESCE(BOOL_OR(ubs.scope_type = 'branch_group'), FALSE) THEN 'branch_group'
+                    ELSE 'branch'
+                END AS scope_mode,
             COALESCE(STRING_AGG(DISTINCT r.code, ', ' ORDER BY r.code), '') AS role_codes_str,
             COALESCE(STRING_AGG(DISTINCT COALESCE(NULLIF(r.name, ''), r.name, r.code), ', ' ORDER BY COALESCE(NULLIF(r.name, ''), r.name, r.code)), '') AS roles_label,
             CASE
@@ -756,16 +776,17 @@ function cmms_user_line_notify_is_enabled(array $uRow): bool {
                         data-roleid="<?= h((string) ($uRow['primary_role_id'] ?? '')) ?>"
                         data-scopemode="<?= h((string) ($uRow['scope_mode'] ?? 'branch')) ?>"
                         data-branchid="<?= h((string) ($uRow['primary_branch_id'] ?? '')) ?>
-/* ORG_USER_UNLINKED_BRANCH_BADGE_START */
-<?php if (empty($uRow['primary_branch_id'])): ?>
-  <span class="badge bg-warning-subtle text-warning-emphasis border border-warning-subtle ms-1">ยังไม่ผูกสาขา</span>
-<?php endif; ?>
-/* ORG_USER_UNLINKED_BRANCH_BADGE_END */"
+"
                         data-lineuid="<?= h((string) ($uRow['line_user_id'] ?? '')) ?>"
                         onclick="openEditUserModal(this)"
                       >
                         <i class="fa-solid fa-pen-to-square me-1"></i> แก้ไข
                       </button>
+                <?php /* ORG_USER_UNLINKED_BRANCH_BADGE_START */ ?>
+<?php if (empty($uRow['primary_branch_id'])): ?>
+  <span class="badge bg-warning-subtle text-warning-emphasis border border-warning-subtle ms-1">ยังไม่ผูกสาขา</span>
+<?php endif; ?>
+<?php /* ORG_USER_UNLINKED_BRANCH_BADGE_END */ ?>
                     <?php endif; ?>
                   </div>
                 </div>
