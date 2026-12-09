@@ -330,8 +330,41 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && (string)($_POST['action'] ?? '') ==
             exit;
         }
 
-        $canEditRow = function_exists('can_edit_work_order_row')
-            ? can_edit_work_order_row((bool)($hasAllBranches ?? false), (array)($allowedBranchIds ?? []), $woTarget)
+                    $schedRoleCodes = array_map('strtolower', array_map('trim', array_map('strval', (array)($user['role_codes'] ?? $_SESSION['user_roles'] ?? $_SESSION['cmms_user']['role_codes'] ?? []))));
+                    $schedSingleRole = strtolower(trim((string)($user['role'] ?? $user['user_role'] ?? $_SESSION['user_role'] ?? $_SESSION['cmms_user']['role'] ?? '')));
+                    if ($schedSingleRole !== '' && !in_array($schedSingleRole, $schedRoleCodes, true)) { $schedRoleCodes[] = $schedSingleRole; }
+                    if (isset($pdo) && $pdo instanceof PDO && $actorId !== '') {
+                        try {
+                            $rStmt = $pdo->prepare("SELECT LOWER(COALESCE(r.code, '')) FROM public.user_roles ur JOIN public.roles r ON r.id = ur.role_id WHERE ur.user_id = :uid");
+                            $rStmt->execute(['uid' => $actorId]);
+                            foreach ($rStmt->fetchAll(PDO::FETCH_COLUMN) as $rc) {
+                                $rcNorm = strtolower(trim((string)$rc));
+                                if ($rcNorm !== '' && !in_array($rcNorm, $schedRoleCodes, true)) { $schedRoleCodes[] = $rcNorm; }
+                            }
+                        } catch (Throwable $e) {}
+                    }
+                    $schedHasAll = !empty($user['has_all_branches']) || !empty($_SESSION['has_all_branches']) || !empty($_SESSION['cmms_user']['has_all_branches']);
+                    if (array_intersect($schedRoleCodes, ['system_admin', 'central_maint_mgr'])) { $schedHasAll = true; }
+                    $schedAllowedBranches = array_values(array_unique(array_filter(array_map('strval', (array)($user['branch_ids'] ?? $_SESSION['branch_ids'] ?? $_SESSION['cmms_user']['branch_ids'] ?? [])), static fn($v) => trim($v) !== '')));
+                    $schedOrgId = trim((string)($user['organization_id'] ?? $_SESSION['cmms_user']['organization_id'] ?? (is_array($woTarget) ? ($woTarget['organization_id'] ?? '') : '')));
+                    if (isset($pdo) && $pdo instanceof PDO && $actorId !== '') {
+                        try {
+                            $scSql = $schedOrgId !== ''
+                                ? "SELECT scope_type, branch_id FROM public.user_branch_scopes WHERE user_id = :uid AND organization_id = :oid"
+                                : "SELECT scope_type, branch_id FROM public.user_branch_scopes WHERE user_id = :uid";
+                            $scStmt = $pdo->prepare($scSql);
+                            $scStmt->execute($schedOrgId !== '' ? ['uid' => $actorId, 'oid' => $schedOrgId] : ['uid' => $actorId]);
+                            foreach ($scStmt->fetchAll(PDO::FETCH_ASSOC) as $scRow) {
+                                $st = strtolower(trim((string)($scRow['scope_type'] ?? '')));
+                                if (in_array($st, ['all', 'all_branches', 'global'], true)) { $schedHasAll = true; }
+                                $bid = trim((string)($scRow['branch_id'] ?? ''));
+                                if ($bid !== '' && !in_array($bid, $schedAllowedBranches, true)) { $schedAllowedBranches[] = $bid; }
+                            }
+                        } catch (Throwable $e) {}
+                    }
+                    $schedCanUpdate = (bool)($canUpdateWorkOrder ?? false) || (bool)array_intersect($schedRoleCodes, ['system_admin', 'central_maint_mgr', 'regional_manager', 'branch_manager', 'department_head', 'it_technician', 'general_technician', 'admin', 'super_admin', 'manager', 'technician', 'tech', 'engineer', 'supervisor']);
+                    $canEditRow = function_exists('can_edit_work_order_row')
+                        ? (is_array($woTarget) ? can_edit_work_order_row($woTarget, $schedCanUpdate, $schedHasAll, $schedAllowedBranches, (string)$actorId) : false)
             : true;
 
         if (!$canEditRow) {
@@ -563,32 +596,34 @@ if ($userId !== '' && $orgId !== '') {
         );
         $scopeStmt->execute(['uid' => $userId, 'oid' => $orgId]);
         $scopeRows = $scopeStmt->fetchAll(PDO::FETCH_ASSOC);
-        $freshIds = array_map('strval', $allowedBranchIds);
-        $freshAll = $hasAllBranches;
-        if (!empty($scopeRows)) {
-            $freshIds = [];
-            $freshAll = false;
-            foreach ($scopeRows as $sr) {
-                $stType = strtolower(trim((string) ($sr['scope_type'] ?? '')));;
-                if ($stType === 'all_branches' || $stType === 'all') {
-                    $freshAll = true;
-                }
-                $bVal = trim((string) ($sr['branch_id'] ?? ''));
-                if ($bVal !== '' && !in_array($bVal, $freshIds, true)) {
-                    $freshIds[] = $bVal;
-                }
-            }
-        }
-        $empBrStmt = $pdo->prepare(
-            "SELECT e.branch_id FROM users u LEFT JOIN employees e ON e.id = u.employee_id AND e.deleted_at IS NULL WHERE u.id = :uid AND u.organization_id = :oid AND u.deleted_at IS NULL LIMIT 1"
-        );
-        $empBrStmt->execute(['uid' => $userId, 'oid' => $orgId]);
-        $empBrId = trim((string) ($empBrStmt->fetchColumn() ?? ''));
-        if ($empBrId !== '' && !in_array($empBrId, $freshIds, true)) {
-            $freshIds[] = $empBrId;
-        }
-        $hasAllBranches = $freshAll;
-        $allowedBranchIds = array_values(array_unique(array_filter($freshIds, static fn($v) => $v !== '')));;
+                    $freshIds = array_map('strval', (array)($allowedBranchIds ?? []));
+                    $freshAll = (bool)($hasAllBranches ?? false);
+                    $rolePool = array_map('strtolower', (array)($__woRoles ?? $_SESSION['user_roles'] ?? []));
+                    if (array_intersect($rolePool, ['system_admin', 'central_maint_mgr'])) {
+                        $freshAll = true;
+                    }
+                    if (!empty($scopeRows)) {
+                        foreach ($scopeRows as $sr) {
+                            $stType = strtolower(trim((string)($sr['scope_type'] ?? '')));
+                            if ($stType === 'all_branches' || $stType === 'all' || $stType === 'global') {
+                                $freshAll = true;
+                            }
+                            $bVal = trim((string)($sr['branch_id'] ?? ''));
+                            if ($bVal !== '' && !in_array($bVal, $freshIds, true)) {
+                                $freshIds[] = $bVal;
+                            }
+                        }
+                    }
+                    $empBrStmt = $pdo->prepare(
+                        "SELECT e.branch_id FROM users u LEFT JOIN employees e ON e.id = u.employee_id AND e.deleted_at IS NULL WHERE u.id = :uid AND u.organization_id = :oid AND u.deleted_at IS NULL LIMIT 1"
+                    );
+                    $empBrStmt->execute(['uid' => $userId, 'oid' => $orgId]);
+                    $empBrId = trim((string)($empBrStmt->fetchColumn() ?? ''));
+                    if ($empBrId !== '' && !in_array($empBrId, $freshIds, true)) {
+                        $freshIds[] = $empBrId;
+                    }
+                    $hasAllBranches = $freshAll;
+                    $allowedBranchIds = array_values(array_unique(array_filter($freshIds, static fn($v) => $v !== '')));
         $placeholders = [];
         $params = ['org' => $orgId];
         foreach ($allowedBranchIds as $idx => $bid) {
@@ -807,10 +842,12 @@ $pdo->beginTransaction();
 
             $insSql = 'INSERT INTO work_orders (
                 organization_id, branch_id, requester_user_id, asset_id, vehicle_id,
-                wo_number, service_domain, wo_type, priority, status, title, description
+                wo_number, service_domain, wo_type, priority, status, title, description,
+                issue_template_id, issue_title_snapshot
             ) VALUES (
                 :org_id, :branch_id, :req_uid, :asset_id, :vehicle_id,
-                :wo_number, :domain, :wo_type, :priority, :status, :title, :description
+                :wo_number, :domain, :wo_type, :priority, :status, :title, :description,
+                :issue_template_id, :issue_title_snapshot
             ) RETURNING id';
 
             $insStmt = $pdo->prepare($insSql);
@@ -2205,6 +2242,7 @@ $__canClaimWo = !$isExecReadOnly && (bool) $canUpdateWorkOrder
           data-suggested-code="<?= h((string)($wo['title'] ?? '')) ?>">
     + เพิ่มเข้าทะเบียน
   </button>
+<button type="button" class="btn btn-sm btn-outline-dark w-100 mt-1 js-open-wo-schedule" data-bs-toggle="modal" data-bs-target="#woScheduleModal" data-wo-id="<?= h((string)($wo['id'] ?? '')) ?>" data-wo-number="<?= h((string)($wo['wo_number'] ?? '')) ?>" data-tech-id="<?= h((string)($wo['assigned_user_id'] ?? '')) ?>">จัดคิว / เลือกช่าง</button>
 <?php else: ?>
   <a href="assets.php" class="btn btn-sm btn-outline-success w-100 mt-1">ในทะเบียนแล้ว</a>
 <?php endif; ?>
@@ -2227,14 +2265,18 @@ $__schedTechs = [];
 $__schedErr = '';
 if (isset($pdo) && $pdo instanceof PDO) {
     try {
-        $stTech = $pdo->query("
-            SELECT id, COALESCE(NULLIF(TRIM(username), ''), id::text) AS display_name
-            FROM public.users
-            WHERE deleted_at IS NULL
-            ORDER BY display_name ASC
-            LIMIT 100
-        ");
-        $__schedTechs = $stTech ? ($stTech->fetchAll(PDO::FETCH_ASSOC) ?: []) : [];
+                    $stTech = $pdo->query("
+                        SELECT DISTINCT u.id, COALESCE(NULLIF(TRIM(e.full_name), ''), NULLIF(TRIM(u.username), ''), u.id::text) AS display_name
+                        FROM public.users u
+                        INNER JOIN public.user_roles ur ON ur.user_id = u.id
+                        INNER JOIN public.roles r ON r.id = ur.role_id
+                        LEFT JOIN public.employees e ON e.id = u.employee_id
+                        WHERE u.deleted_at IS NULL
+                          AND r.code IN ('system_admin', 'central_maint_mgr', 'general_technician', 'it_technician')
+                        ORDER BY display_name ASC
+                        LIMIT 100
+                    ");
+                    $__schedTechs = $stTech ? ($stTech->fetchAll(PDO::FETCH_ASSOC) ?: []) : [];
     } catch (Throwable $e) {
         $__schedErr .= 'TECH_ERR: ' . $e->getMessage() . ' ';
     }
@@ -2602,14 +2644,15 @@ $__schedTechs = [];
 $__schedErr = '';
 if (isset($pdo) && $pdo instanceof PDO) {
     try {
-        $stTech = $pdo->query("
-            SELECT id, COALESCE(NULLIF(TRIM(username), ''), id::text) AS display_name
-            FROM public.users
-            WHERE deleted_at IS NULL
-            ORDER BY display_name ASC
-            LIMIT 100
-        ");
-        $__schedTechs = $stTech ? ($stTech->fetchAll(PDO::FETCH_ASSOC) ?: []) : [];
+                    $stTech = $pdo->query("
+                        SELECT u.id, COALESCE(NULLIF(TRIM(e.full_name), ''), NULLIF(TRIM(u.username), ''), u.id::text) AS display_name
+                        FROM public.users u
+                        LEFT JOIN public.employees e ON e.id = u.employee_id
+                        WHERE u.deleted_at IS NULL
+                        ORDER BY display_name ASC
+                        LIMIT 100
+                    ");
+                    $__schedTechs = $stTech ? ($stTech->fetchAll(PDO::FETCH_ASSOC) ?: []) : [];
     } catch (Throwable $e) {
         $__schedErr .= 'TECH_ERR: ' . $e->getMessage() . ' ';
     }
