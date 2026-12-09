@@ -57,6 +57,11 @@ $rolesLabelNav = (string)($userObj['roles_label'] ?? '');
             <i class="fa-solid fa-sliders me-1"></i>ตั้งค่าระบบและโทเคน
           </a>
         </li>
+              <li class="nav-item">
+                <a class="nav-link <?= $currentPage === 'issue_templates.php' ? 'active fw-semibold' : '' ?>" href="/issue_templates.php">
+                  <i class="fa-solid fa-list-check me-1"></i>รายการปัญหา
+                </a>
+              </li>
         <?php endif; ?>
       </ul>
       <div class="d-flex align-items-center gap-3 text-white">

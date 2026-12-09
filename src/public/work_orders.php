@@ -1,6 +1,7 @@
 <?php
 declare(strict_types=1);
 require_once __DIR__ . '/includes/wo_extra_fields.php';
+require_once __DIR__ . '/includes/issue_dropdown.php';
 require_once __DIR__ . '/includes/bootstrap.php';
 require_once __DIR__ . '/includes/line_notify.php';
 
@@ -370,7 +371,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && (string)($_POST['action'] ?? '') ==
             $overlapCount = (int)$stOv->fetchColumn();
         }
 
-        $pdo->beginTransaction();
+        $issueSelection = cmms_resolve_issue_selection($pdo, $_POST);
+if ($issueSelection['error'] !== null) {
+    throw new RuntimeException($issueSelection['error']);
+}
+if (!empty($issueSelection['issue_title_snapshot']) && trim((string)($title ?? '')) === '') {
+    $title = $issueSelection['issue_title_snapshot'];
+}
+$pdo->beginTransaction();
         try {
             $stPrev = $pdo->prepare("
                 SELECT id, assigned_user_id, scheduled_start, scheduled_end
@@ -788,6 +796,13 @@ if ($saveToRegistry && ($assetId === null || $assetId === '') && $manualMachineI
     }
 }
 /* USER_MACHINE_REGISTRY_LOGIC_END */
+$issueSelection = cmms_resolve_issue_selection($pdo, $_POST);
+if ($issueSelection['error'] !== null) {
+    throw new RuntimeException($issueSelection['error']);
+}
+if (!empty($issueSelection['issue_title_snapshot']) && trim((string)($title ?? '')) === '') {
+    $title = $issueSelection['issue_title_snapshot'];
+}
 $pdo->beginTransaction();
 
             $insSql = 'INSERT INTO work_orders (
@@ -812,6 +827,8 @@ $pdo->beginTransaction();
                 'status'      => 'submitted',
                 'title'       => $title,
                 'description' => $fullDescription,
+                        'issue_template_id' => $issueSelection['issue_template_id'],
+                        'issue_title_snapshot' => $issueSelection['issue_title_snapshot'],
             ]);
             $woId = (string) $insStmt->fetchColumn();
 
@@ -948,7 +965,14 @@ $pdo->beginTransaction();
                 $setParts[] = 'updated_at = NOW()';
             }
 
-            $pdo->beginTransaction();
+            $issueSelection = cmms_resolve_issue_selection($pdo, $_POST);
+if ($issueSelection['error'] !== null) {
+    throw new RuntimeException($issueSelection['error']);
+}
+if (!empty($issueSelection['issue_title_snapshot']) && trim((string)($title ?? '')) === '') {
+    $title = $issueSelection['issue_title_snapshot'];
+}
+$pdo->beginTransaction();
             $upd = $pdo->prepare('UPDATE work_orders SET ' . implode(', ', $setParts) . ' WHERE id::text = :id');
             $upd->execute($params);
 
@@ -1108,7 +1132,14 @@ if ($action === 'update_status') {
     }
     $combinedLogNote = implode(' | ', $logParts);
 
-    $pdo->beginTransaction();
+    $issueSelection = cmms_resolve_issue_selection($pdo, $_POST);
+if ($issueSelection['error'] !== null) {
+    throw new RuntimeException($issueSelection['error']);
+}
+if (!empty($issueSelection['issue_title_snapshot']) && trim((string)($title ?? '')) === '') {
+    $title = $issueSelection['issue_title_snapshot'];
+}
+$pdo->beginTransaction();
     $pdo->prepare('UPDATE work_orders SET ' . implode(', ', $setClauses) . ' WHERE id::text = :id')
         ->execute($updParams);
 
@@ -1523,6 +1554,49 @@ foreach ($workOrders as $rowItem) {
               <label class="form-label fw-semibold">หัวข้อปัญหา *</label>
               <input type="text" name="title" class="form-control" placeholder="เช่น เครื่อง POS สาขากันทรลักษณ์ไม่พิมพ์ใบเสร็จ" required>
             </div>
+                  <div class="col-12 mt-2">
+                    <label for="issueTemplateSelect" class="form-label fw-semibold">รายการปัญหา (Dropdown)</label>
+                    <select name="issue_template_id" id="issueTemplateSelect" class="form-select">
+                      <option value="">-- เลือกรายการปัญหา --</option>
+                      <?php
+                        $__issueData = cmms_load_issue_dropdown_data($pdo, $preDomain !== '' ? $preDomain : 'it');
+                        foreach ($__issueData['categories'] as $__cat):
+                          $__cid = (int) $__cat['id'];
+                          if (empty($__issueData['templates_by_category'][$__cid])) continue;
+                      ?>
+                        <optgroup label="<?= h((string) $__cat['name']) ?>">
+                          <?php foreach ($__issueData['templates_by_category'][$__cid] as $__tpl): ?>
+                            <option value="<?= (int) $__tpl['id'] ?>" data-title="<?= h((string) $__tpl['title']) ?>" data-priority="<?= h((string) $__tpl['default_priority']) ?>">
+                              <?= h((string) $__tpl['title']) ?>
+                            </option>
+                          <?php endforeach; ?>
+                        </optgroup>
+                      <?php endforeach; ?>
+                      <option value="other">อื่นๆ (โปรดระบุรายละเอียดเพิ่มเติม)</option>
+                    </select>
+                  </div>
+                  <div class="col-12 mt-2" id="customIssueTitleBox" style="display:none;">
+                    <label for="customIssueTitleInput" class="form-label fw-semibold">ระบุรายการปัญหาเพิ่มเติม</label>
+                    <input type="text" name="custom_issue_title" id="customIssueTitleInput" class="form-control" maxlength="200" placeholder="ระบุอาการหรือหัวข้อปัญหาเพิ่มเติม">
+                  </div>
+                  <script>
+                  (function () {
+                    const sel = document.getElementById('issueTemplateSelect');
+                    const box = document.getElementById('customIssueTitleBox');
+                    const titleField = document.querySelector('input[name="title"]');
+                    if (!sel || !box) return;
+                    function syncIssueUi() {
+                      const isOther = sel.value === 'other';
+                      box.style.display = isOther ? '' : 'none';
+                      const opt = sel.options[sel.selectedIndex];
+                      if (!isOther && sel.value !== '' && opt && titleField && titleField.value.trim() === '') {
+                        titleField.value = opt.getAttribute('data-title') || opt.textContent.trim();
+                      }
+                    }
+                    sel.addEventListener('change', syncIssueUi);
+                    syncIssueUi();
+                  })();
+                  </script>
           </div>
 
           <div class="row g-3 mb-3">
