@@ -1280,12 +1280,14 @@ $rawDateTo = trim((string) ($_GET['date_to'] ?? ''));
 $filterDateFrom = preg_match('/^\d{4}-\d{2}-\d{2}$/', $rawDateFrom) ? $rawDateFrom : '';
 $filterDateTo = preg_match('/^\d{4}-\d{2}-\d{2}$/', $rawDateTo) ? $rawDateTo : '';
 
-$listSql = "SELECT wo.id, wo.wo_number, wo.branch_id, wo.requester_user_id, wo.service_domain, wo.priority, wo.status, wo.title, wo.description, wo.created_at,
-                   b.code AS branch_code, b.name AS branch_name,
-                   COALESCE(e.full_name, u.username, '-') AS requester_name,
-                   COALESCE(ae.full_name, au.username, '') AS assignee_name
-            FROM work_orders wo
-            LEFT JOIN branches b ON b.id = wo.branch_id
+        $listSql = "SELECT wo.id, wo.wo_number, wo.branch_id, wo.asset_id, wo.requester_user_id, wo.service_domain, wo.priority, wo.status, wo.title, wo.description, wo.created_at,
+                       a.asset_code, a.name AS asset_name,
+                       b.code AS branch_code, b.name AS branch_name,
+                       COALESCE(e.full_name, u.username, '-') AS requester_name,
+                       COALESCE(ae.full_name, au.username, '') AS assignee_name
+                FROM work_orders wo
+                LEFT JOIN public.assets a ON a.id = wo.asset_id
+                LEFT JOIN branches b ON b.id = wo.branch_id
             LEFT JOIN users u ON u.id = wo.requester_user_id
             LEFT JOIN employees e ON e.id = u.employee_id
             LEFT JOIN users au ON au.id = wo.assigned_user_id
@@ -1418,9 +1420,12 @@ $machineFilterNorm = strtoupper(preg_replace('/\s+/', '', $machineFilterRaw));
 $machineHistoryGroups = [];
 foreach ($workOrders as $rowItem) {
     $blobText = (string) ($rowItem['title'] ?? '') . ' ' . (string) ($rowItem['description'] ?? '');
-    if (preg_match('/(?:รหัสเครื่อง|ทะเบียน|Serial|code)\s*[:\-]?\s*([A-Za-z0-9\-_ก-ฮ]+)/iu', $blobText, $mCode)) {
+    $assetCodeVal = strtoupper(trim((string) ($rowItem['asset_code'] ?? '')));
+    if ($assetCodeVal !== '') {
+        $codeKey = $assetCodeVal;
+    } elseif (preg_match('/(?:รหัส(?:เครื่อง|สินทรัพย์|ครุภัณฑ์)?|เครื่อง|Asset|Serial|code)\s*[:\-]?\s*([A-Za-z0-9\-_ก-ฮ]+)/iu', $blobText, $mCode)) {
         $codeKey = strtoupper(trim((string) $mCode[1]));
-    } elseif (preg_match('/\b(0\d{2,}|[A-Za-z]{2,}-?\d{1,})\b/', $blobText, $mNum)) {
+    } elseif (preg_match('/\b(0\d{2}|[A-Za-z]{2,}-?\d{1,})\b/', $blobText, $mNum)) {
         $codeKey = strtoupper(trim((string) $mNum[1]));
     } else {
         $codeKey = 'UNSPECIFIED';
@@ -2030,6 +2035,7 @@ $pctDone = (int) round((($statusCounts['completed'] + $statusCounts['closed']) /
                 'description'    => (string) ($wo['description'] ?? ''),
                 'requester_name' => (string) ($wo['requester_name'] ?? '-'),
                 'created_at'     => (string) ($wo['created_at'] ?? ''),
+            'schedule_summary' => !empty($wo['schedule_summary']) ? (string)$wo['schedule_summary'] : (!empty($wo['assignee_name']) ? 'ผู้รับผิดชอบ: ' . (string)$wo['assignee_name'] : 'รอจัดคิวช่าง'),
                 'attachments'    => $woAtts,
               ];
             ?>
@@ -2272,7 +2278,7 @@ if (isset($pdo) && $pdo instanceof PDO) {
                         INNER JOIN public.roles r ON r.id = ur.role_id
                         LEFT JOIN public.employees e ON e.id = u.employee_id
                         WHERE u.deleted_at IS NULL
-                          AND r.code IN ('system_admin', 'central_maint_mgr', 'general_technician', 'it_technician')
+                  AND r.code IN ('system_admin', 'general_technician', 'it_technician')
                         ORDER BY display_name ASC
                         LIMIT 100
                     ");
@@ -2444,6 +2450,7 @@ if (isset($pdo) && $pdo instanceof PDO) {
             <div class="col-12 col-md-6 text-break"><strong>สายงาน / ความเร่งด่วน:</strong> <span id="woModalDomainPriority">-</span></div>
             <div class="col-12 col-md-6 text-break"><strong>สถานะ:</strong> <span id="woModalStatus">-</span></div>
             <div class="col-12 col-md-6 text-break"><strong>ผู้แจ้ง / เวลา:</strong> <span id="woModalRequester">-</span></div>
+            <div class="col-12 text-break"><strong>นัดหมาย / ช่างผู้รับผิดชอบ:</strong> <span id="woModalScheduleSummary">รอจัดคิวช่าง</span></div>
           </div>
 
           <div class="mb-3">
@@ -2537,6 +2544,7 @@ if (isset($pdo) && $pdo instanceof PDO) {
       document.getElementById('woModalDomainPriority').textContent = (data.service_domain || '-') + ' / ' + (data.priority || '-');
       document.getElementById('woModalStatus').textContent = data.status || '-';
       document.getElementById('woModalRequester').textContent = (data.requester_name || '-') + (data.created_at ? ' (' + data.created_at + ')' : '');
+      const schedEl = document.getElementById('woModalScheduleSummary'); if (schedEl) { schedEl.textContent = data.schedule_summary || 'รอจัดคิวช่าง'; }
       document.getElementById('woModalSubject').textContent = data.title || '-';
       document.getElementById('woModalDesc').textContent = data.description || '-';
 
@@ -2644,14 +2652,17 @@ $__schedTechs = [];
 $__schedErr = '';
 if (isset($pdo) && $pdo instanceof PDO) {
     try {
-                    $stTech = $pdo->query("
-                        SELECT u.id, COALESCE(NULLIF(TRIM(e.full_name), ''), NULLIF(TRIM(u.username), ''), u.id::text) AS display_name
-                        FROM public.users u
-                        LEFT JOIN public.employees e ON e.id = u.employee_id
-                        WHERE u.deleted_at IS NULL
-                        ORDER BY display_name ASC
-                        LIMIT 100
-                    ");
+            $stTech = $pdo->query("
+                SELECT DISTINCT u.id, COALESCE(NULLIF(TRIM(e.full_name), ''), NULLIF(TRIM(u.username), ''), u.id::text) AS display_name
+                FROM public.users u
+                INNER JOIN public.user_roles ur ON ur.user_id = u.id
+                INNER JOIN public.roles r ON r.id = ur.role_id
+                LEFT JOIN public.employees e ON e.id = u.employee_id
+                WHERE u.deleted_at IS NULL
+                  AND r.code IN ('system_admin', 'general_technician', 'it_technician')
+                ORDER BY display_name ASC
+                LIMIT 100
+            ");
                     $__schedTechs = $stTech ? ($stTech->fetchAll(PDO::FETCH_ASSOC) ?: []) : [];
     } catch (Throwable $e) {
         $__schedErr .= 'TECH_ERR: ' . $e->getMessage() . ' ';
