@@ -66,7 +66,7 @@ services:
     container_name: cmms_worker
     restart: unless-stopped
     working_dir: /var/www/html
-    command: ["sh", "-c", "if [ -f artisan ]; then php artisan queue:work redis --sleep=3 --tries=3 --backoff=15; else echo 'Waiting for artisan...'; tail -f /dev/null; fi"]
+    command: ["sh", "-c", "while true; do php /var/www/html/bin/run_daily_summary.php --check-due >> /tmp/daily_summary_worker.log 2>&1; sleep 60; done"]
     volumes:
       - ./src:/var/www/html
       - ./attachments:/var/www/html/storage/attachments
@@ -104,3 +104,5 @@ networks:
   internal_net:
     driver: bridge
     internal: true
+
+

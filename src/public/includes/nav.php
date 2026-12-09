@@ -62,6 +62,11 @@ $rolesLabelNav = (string)($userObj['roles_label'] ?? '');
                   <i class="fa-solid fa-list-check me-1"></i>รายการปัญหา
                 </a>
               </li>
+                <li class="nav-item">
+                    <a class="nav-link <?= $currentPage === 'daily_summary_settings.php' ? 'active fw-semibold' : '' ?>" href="/daily_summary_settings.php">
+                        <i class="fa-solid fa-calendar-check me-1"></i>สรุปงานรายวัน
+                    </a>
+                </li>
         <?php endif; ?>
       </ul>
       <div class="d-flex align-items-center gap-3 text-white">

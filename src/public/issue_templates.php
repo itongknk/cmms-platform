@@ -6,6 +6,8 @@ require_once __DIR__ . '/includes/issue_dropdown.php';
 
 require_login();
 
+$pdo = function_exists('db') ? db() : ($GLOBALS['pdo'] ?? null);
+
 if (!can('org.manage') && !can('identity.manage') && !can('audit.view')) {
     http_response_code(403);
     exit('Forbidden: ไม่มีสิทธิ์เข้าถึงหน้าจัดการรายการปัญหา');
