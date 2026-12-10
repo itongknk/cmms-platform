@@ -23,8 +23,21 @@ if (!empty($_SESSION['org_users_flash']) && is_array($_SESSION['org_users_flash'
 function redirect_org_users(string $type, string $msg): never
 {
     $_SESSION['org_users_flash'] = ['type' => $type, 'msg' => $msg];
-    header('Location: /org_users.php', true, 303);
+    $qs = cmms_org_users_filter_query();
+    header('Location: /org_users.php' . ($qs !== '' ? '?' . $qs : ''), true, 303);
     exit;
+}
+function cmms_org_users_filter_query(array $overrides = []): string {
+    $keys = ['q', 'role', 'status', 'line'];
+    $params = [];
+    foreach ($keys as $k) {
+        $val = array_key_exists($k, $overrides) ? (string)$overrides[$k] : (string)($_GET[$k] ?? '');
+        $val = trim($val);
+        if ($val !== '') {
+            $params[$k] = $val;
+        }
+    }
+    return http_build_query($params);
 }
 
 $roleFriendlyLabels = [
@@ -476,22 +489,120 @@ $roles = $pdo->prepare(
 $roles->execute(['org_id' => $orgId]);
 $roleList = $roles->fetchAll();
 
+$filterQ      = trim((string)($_GET['q'] ?? ''));
+$filterRole   = trim((string)($_GET['role'] ?? ''));
+$filterStatus = trim((string)($_GET['status'] ?? ''));
+$filterLine   = trim((string)($_GET['line'] ?? ''));
+
+$validRoleCodes = [];
+foreach ($roleList as $rItem) {
+    if (!empty($rItem['code'])) {
+        $validRoleCodes[(string)$rItem['code']] = true;
+    }
+}
+if ($filterRole !== '' && !isset($validRoleCodes[$filterRole])) {
+    $filterRole = '';
+}
+if (!in_array($filterStatus, ['active', 'inactive'], true)) {
+    $filterStatus = '';
+}
+if (!in_array($filterLine, ['linked', 'unlinked'], true)) {
+    $filterLine = '';
+}
+
+$whereParts = ['u.organization_id = :org_id', 'u.deleted_at IS NULL'];
+$queryParams = ['org_id' => $orgId];
+
+if ($filterQ !== '') {
+    $escapedQ = str_replace(['\\', '%', '_'], ['\\\\', '\\%', '\\_'], $filterQ);
+    $whereParts[] = "(u.username ILIKE :q OR COALESCE(e.full_name, '') ILIKE :q OR COALESCE(e.employee_code, '') ILIKE :q OR COALESCE(u.line_user_id, '') ILIKE :q)";
+    $queryParams['q'] = '%' . $escapedQ . '%';
+}
+if ($filterRole !== '') {
+    $whereParts[] = "EXISTS (
+        SELECT 1 FROM user_roles urf
+        JOIN roles rf ON rf.id = urf.role_id
+        WHERE urf.user_id = u.id AND rf.code = :role_code
+    )";
+    $queryParams['role_code'] = $filterRole;
+}
+if ($filterStatus !== '') {
+    $whereParts[] = "u.status = :user_status";
+    $queryParams['user_status'] = $filterStatus;
+}
+if ($filterLine === 'linked') {
+    $whereParts[] = "COALESCE(TRIM(u.line_user_id), '') <> ''";
+} elseif ($filterLine === 'unlinked') {
+    $whereParts[] = "COALESCE(TRIM(u.line_user_id), '') = ''";
+}
+
+$whereSql = implode(' AND ', $whereParts);
+
+$filterQ      = trim((string)($_GET['q'] ?? ''));
+$filterRole   = trim((string)($_GET['role'] ?? ''));
+$filterStatus = trim((string)($_GET['status'] ?? ''));
+$filterLine   = trim((string)($_GET['line'] ?? ''));
+
+$validRoleCodes = [];
+foreach ($roleList as $rItem) {
+    if (!empty($rItem['code'])) {
+        $validRoleCodes[(string)$rItem['code']] = true;
+    }
+}
+if ($filterRole !== '' && !isset($validRoleCodes[$filterRole])) {
+    $filterRole = '';
+}
+if (!in_array($filterStatus, ['active', 'inactive'], true)) {
+    $filterStatus = '';
+}
+if (!in_array($filterLine, ['linked', 'unlinked'], true)) {
+    $filterLine = '';
+}
+
+$whereParts = ['u.organization_id = :org_id', 'u.deleted_at IS NULL'];
+$queryParams = ['org_id' => $orgId];
+
+if ($filterQ !== '') {
+    $escapedQ = str_replace(['\\', '%', '_'], ['\\\\', '\\%', '\\_'], $filterQ);
+    $whereParts[] = "(u.username ILIKE :q OR COALESCE(e.full_name, '') ILIKE :q OR COALESCE(e.employee_code, '') ILIKE :q OR COALESCE(u.line_user_id, '') ILIKE :q)";
+    $queryParams['q'] = '%' . $escapedQ . '%';
+}
+if ($filterRole !== '') {
+    $whereParts[] = "EXISTS (
+        SELECT 1 FROM user_roles urf
+        JOIN roles rf ON rf.id = urf.role_id
+        WHERE urf.user_id = u.id AND rf.code = :role_code
+    )";
+    $queryParams['role_code'] = $filterRole;
+}
+if ($filterStatus !== '') {
+    $whereParts[] = "u.status = :user_status";
+    $queryParams['user_status'] = $filterStatus;
+}
+if ($filterLine === 'linked') {
+    $whereParts[] = "COALESCE(TRIM(u.line_user_id), '') <> ''";
+} elseif ($filterLine === 'unlinked') {
+    $whereParts[] = "COALESCE(TRIM(u.line_user_id), '') = ''";
+}
+
+$whereSql = implode(' AND ', $whereParts);
+
 $usersStmt = $pdo->prepare(
     "SELECT u.id, u.username, u.status, u.line_user_id,
             COALESCE(u.line_notify_enabled, TRUE) AS line_notify_enabled,
             e.employee_code, e.full_name, e.branch_id AS emp_branch_id,
-                COALESCE(MAX(CASE WHEN ubs.scope_type = 'branch' THEN ubs.branch_id::text END), e.branch_id::text) AS primary_branch_id,
-                CASE
-                    WHEN COALESCE(BOOL_OR(ubs.scope_type = 'all_branches'), FALSE) THEN 'all'
-                    WHEN COALESCE(BOOL_OR(ubs.scope_type = 'branch_group'), FALSE) THEN 'branch_group'
-                    ELSE 'branch'
-                END AS scope_mode,
+            COALESCE(MAX(CASE WHEN ubs.scope_type = 'branch' THEN ubs.branch_id::text END), e.branch_id::text) AS primary_branch_id,
+            CASE
+                WHEN COALESCE(BOOL_OR(ubs.scope_type = 'all_branches'), FALSE) THEN 'all'
+                WHEN COALESCE(BOOL_OR(ubs.scope_type = 'branch_group'), FALSE) THEN 'branch_group'
+                ELSE 'branch'
+            END AS scope_mode,
             COALESCE(STRING_AGG(DISTINCT r.code, ', ' ORDER BY r.code), '') AS role_codes_str,
             COALESCE(STRING_AGG(DISTINCT COALESCE(NULLIF(r.name, ''), r.name, r.code), ', ' ORDER BY COALESCE(NULLIF(r.name, ''), r.name, r.code)), '') AS roles_label,
             CASE
                 WHEN COALESCE(BOOL_OR(ubs.scope_type = 'all_branches'), FALSE) THEN 'ทุกสาขา'
                 WHEN COALESCE(BOOL_OR(ubs.scope_type = 'branch_group'), FALSE) THEN 'กลุ่มสาขา'
-                WHEN e.branch_id IS NOT NULL THEN 'ประจำสาขา'
+                WHEN e.branch_id IS NOT NULL THEN 'ตามสาขา'
                 ELSE '-'
             END AS scope_label
      FROM users u
@@ -499,12 +610,12 @@ $usersStmt = $pdo->prepare(
      LEFT JOIN user_roles ur ON ur.user_id = u.id
      LEFT JOIN roles r ON r.id = ur.role_id
      LEFT JOIN user_branch_scopes ubs ON ubs.user_id = u.id
-     WHERE u.organization_id = :org_id AND u.deleted_at IS NULL
+     WHERE {$whereSql}
      GROUP BY u.id, u.username, u.status, u.line_user_id, u.line_notify_enabled, u.created_at,
               e.employee_code, e.full_name, e.branch_id
      ORDER BY u.created_at DESC"
 );
-$usersStmt->execute(['org_id' => $orgId]);
+$usersStmt->execute($queryParams);
 $userList = $usersStmt->fetchAll();
 ?>
 <?php
@@ -710,7 +821,47 @@ function cmms_user_line_notify_is_enabled(array $uRow): bool {
           <div class="card-header bg-white fw-bold py-3">ผู้ใช้งานทั้งหมด (<?= count($userList) ?>)</div>
 
           <!-- มุมมองมือถือ (การ์ดเรียงแนวตั้ง) -->
-          <div class="d-md-none list-group list-group-flush">
+          <div class="p-3 border-bottom bg-light-subtle">
+    <form method="get" action="/org_users.php" class="row g-2 align-items-end">
+        <div class="col-12 col-md-4">
+            <label class="form-label small mb-1">ค้นหา (ชื่อ / Username / รหัส / LINE ID)</label>
+            <input type="text" name="q" value="<?= h($filterQ) ?>" class="form-control form-control-sm" placeholder="พิมพ์คำค้นหา...">
+        </div>
+        <div class="col-6 col-md-3">
+            <label class="form-label small mb-1">บทบาท</label>
+            <select name="role" class="form-select form-select-sm">
+                <option value="">ทั้งหมด</option>
+                <?php foreach ($roleList as $rOpt): ?>
+                    <?php $rCode = (string)($rOpt['code'] ?? ''); ?>
+                    <?php if ($rCode === '') continue; ?>
+                    <?php $rLabel = $roleFriendlyLabels[$rCode] ?? ($rOpt['name'] ?: $rCode); ?>
+                    <option value="<?= h($rCode) ?>" <?= $filterRole === $rCode ? 'selected' : '' ?>><?= h($rLabel) ?></option>
+                <?php endforeach; ?>
+            </select>
+        </div>
+        <div class="col-6 col-md-2">
+            <label class="form-label small mb-1">สถานะ</label>
+            <select name="status" class="form-select form-select-sm">
+                <option value="">ทั้งหมด</option>
+                <option value="active" <?= $filterStatus === 'active' ? 'selected' : '' ?>>ใช้งาน</option>
+                <option value="inactive" <?= $filterStatus === 'inactive' ? 'selected' : '' ?>>ปิดใช้งาน</option>
+            </select>
+        </div>
+        <div class="col-6 col-md-3">
+            <label class="form-label small mb-1">สถานะผูก LINE</label>
+            <select name="line" class="form-select form-select-sm">
+                <option value="">ทั้งหมด</option>
+                <option value="linked" <?= $filterLine === 'linked' ? 'selected' : '' ?>>ผูก LINE แล้ว</option>
+                <option value="unlinked" <?= $filterLine === 'unlinked' ? 'selected' : '' ?>>ยังไม่ผูก LINE</option>
+            </select>
+        </div>
+        <div class="col-6 col-md-12 d-flex justify-content-end gap-2 pt-1">
+            <a href="/org_users.php" class="btn btn-sm btn-outline-secondary">ล้างตัวกรอง</a>
+            <button type="submit" class="btn btn-sm btn-primary">กรองข้อมูล</button>
+        </div>
+    </form>
+</div>
+<div class="d-md-none list-group list-group-flush">
             <?php foreach ($userList as $uRow): ?>
               <?php
               $firstRoleCode = trim(explode(',', (string) $uRow['role_codes_str'])[0] ?? '');
