@@ -197,11 +197,67 @@ function redirect_self_wo(array $preserveQuery = []): never
 $pdo = db();
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && (string)($_POST['action'] ?? '') === 'promote_wo_to_asset') {
+    if (function_exists('verify_csrf')) {
+        verify_csrf();
+    }
     require_once __DIR__ . '/includes/asset_registry.php';
+
+    $promoteFilterQuery = array_filter([
+        'branch_id'      => trim((string) ($_GET['branch_id'] ?? '')),
+        'service_domain' => strtolower(trim((string) ($_GET['service_domain'] ?? ''))),
+        'status'         => strtolower(trim((string) ($_GET['status'] ?? ''))),
+        'priority'       => strtolower(trim((string) ($_GET['priority'] ?? ''))),
+        'q'              => trim((string) ($_GET['q'] ?? '')),
+        'machine_code'   => trim((string) ($_GET['machine_code'] ?? '')),
+        'date_from'      => (preg_match('/^\d{4}-\d{2}-\d{2}$/', trim((string) ($_GET['date_from'] ?? ''))) ? trim((string) ($_GET['date_from'] ?? '')) : ''),
+        'date_to'        => (preg_match('/^\d{4}-\d{2}-\d{2}$/', trim((string) ($_GET['date_to'] ?? ''))) ? trim((string) ($_GET['date_to'] ?? '')) : ''),
+    ], static fn(string $val): bool => $val !== '');
+
     $targetWoId = trim((string)($_POST['wo_id'] ?? ''));
     $customCode = trim((string)($_POST['custom_asset_code'] ?? ''));
-    $orgVal     = (string)($orgId ?? ($_SESSION['cmms_user']['organization_id'] ?? ''));
-    if ($targetWoId !== '' && $orgVal !== '' && isset($pdo) && $pdo instanceof PDO) {
+    $actorUser  = (array)($user ?? $_SESSION['cmms_user'] ?? []);
+    $orgVal     = trim((string)($orgId ?? $actorUser['organization_id'] ?? ''));
+    $actorUid   = trim((string)($userId ?? $actorUser['id'] ?? ''));
+
+    try {
+        if ($targetWoId === '' || $orgVal === '' || !isset($pdo) || !($pdo instanceof PDO)) {
+            throw new RuntimeException('ข้อมูลใบแจ้งซ่อมหรือองค์กรไม่ครบถ้วน');
+        }
+
+        $promHasAll = !empty($actorUser['has_all_branches']);
+        $promBranches = array_values(array_filter(array_map('strval', (array)($actorUser['branch_ids'] ?? []))));
+        $promUserBr = trim((string)($actorUser['branch_id'] ?? ''));
+        if ($promUserBr !== '' && !in_array($promUserBr, $promBranches, true)) {
+            $promBranches[] = $promUserBr;
+        }
+        $promRoles = array_map(
+            static fn($r): string => strtolower(trim((string)$r)),
+            array_merge((array)($actorUser['role_codes'] ?? []), (array)($_SESSION['user_roles'] ?? []))
+        );
+        $promSingleRole = strtolower(trim((string)($actorUser['role'] ?? $actorUser['user_role'] ?? '')));
+        if ($promSingleRole !== '') {
+            $promRoles[] = $promSingleRole;
+        }
+        if (array_intersect($promRoles, ['system_admin', 'central_maint_mgr'])) {
+            $promHasAll = true;
+        }
+        if ($actorUid !== '' && function_exists('table_exists_wo') && table_exists_wo($pdo, 'user_branch_scopes')) {
+            $scStmt = $pdo->prepare(
+                "SELECT scope_type, branch_id FROM user_branch_scopes WHERE user_id = :uid AND organization_id = :oid"
+            );
+            $scStmt->execute([':uid' => $actorUid, ':oid' => $orgVal]);
+            foreach ($scStmt->fetchAll(PDO::FETCH_ASSOC) as $scRow) {
+                $st = strtolower(trim((string)($scRow['scope_type'] ?? '')));
+                if (in_array($st, ['all', 'all_branches', 'global'], true)) {
+                    $promHasAll = true;
+                }
+                $bid = trim((string)($scRow['branch_id'] ?? ''));
+                if ($bid !== '' && !in_array($bid, $promBranches, true)) {
+                    $promBranches[] = $bid;
+                }
+            }
+        }
+
         $stWo = $pdo->prepare("
             SELECT id, organization_id, branch_id, location_id, wo_number, service_domain, title, description, asset_id
             FROM work_orders
@@ -210,81 +266,104 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && (string)($_POST['action'] ?? '') ==
         ");
         $stWo->execute([':id' => $targetWoId, ':org' => $orgVal]);
         $woRow = $stWo->fetch(PDO::FETCH_ASSOC);
-        if ($woRow) {
-            /* PROMOTE_WO_STATUS_MSG_START */
-                $codeToUse = $customCode !== '' ? $customCode : trim((string)$woRow['title']);
-                $dupCheckAssetId = '';
-                if ($codeToUse !== '') {
-                    $normCode = function_exists('normalizeAssetKey')
-                        ? normalizeAssetKey($codeToUse)
-                        : preg_replace('/[\s\-_]+/u', '', mb_strtolower(trim($codeToUse), 'UTF-8'));
-                    $lowerCode = mb_strtolower(trim($codeToUse), 'UTF-8');
-                    $woBranchVal = trim((string)($woRow['branch_id'] ?? ''));
-                    if ($woBranchVal !== '') {
-                        $stDup = $pdo->prepare("
-                            SELECT id
-                            FROM assets
-                            WHERE organization_id = :org_id
-                              AND branch_id = :branch_id
-                              AND deleted_at IS NULL
-                              AND (
-                                  LOWER(REPLACE(REPLACE(REPLACE(TRIM(asset_code), ' ', ''), '-', ''), '_', '')) = :norm_key
-                                  OR LOWER(TRIM(name)) = :asset_name
-                              )
-                            ORDER BY created_at ASC
-                            LIMIT 1
-                        ");
-                        $stDup->execute([
-                            ':org_id'     => (string)$woRow['organization_id'],
-                            ':branch_id'  => $woBranchVal,
-                            ':norm_key'   => $normCode,
-                            ':asset_name' => $lowerCode,
-                        ]);
-                        $dupId = $stDup->fetchColumn();
-                        if ($dupId !== false && $dupId !== null) {
-                            $dupCheckAssetId = (string)$dupId;
-                        }
-                    }
-                }
-                $newAssetId = findOrCreateAssetFromWorkOrder(
-                    $pdo,
-                    [
-                        'save_machine_to_registry' => '1',
-                        'asset_code'               => $codeToUse,
-                        'serial_number'            => $codeToUse,
-                        'title'                    => (string)$woRow['title'],
-                        'description'              => (string)($woRow['description'] ?? ''),
-                    ],
-                    (string)$woRow['organization_id'],
-                    (string)$woRow['branch_id'],
-                    (isset($woRow['location_id']) && trim((string)$woRow['location_id']) !== '') ? (string)$woRow['location_id'] : null,
-                    (string)($woRow['service_domain'] ?? 'general'),
-                    (string)$woRow['wo_number']
-                );
-                if ($newAssetId !== null && $newAssetId !== '') {
-                    $updWo = $pdo->prepare("UPDATE work_orders SET asset_id = :aid, updated_at = NOW() WHERE id = :id");
-                    $updWo->execute([':aid' => $newAssetId, ':id' => $woRow['id']]);
-                                        if ($dupCheckAssetId !== '' && (string)$newAssetId === $dupCheckAssetId) {
-                        $_SESSION['wo_flash'] = [
-                            'type' => 'warning',
-                            'msg'  => 'พบข้อมูลซ้ำในทะเบียนอุปกรณ์เดิม (' . $codeToUse . ') — ผูกกับใบแจ้งซ่อม ' . (string)$woRow['wo_number'] . ' เรียบร้อยแล้ว (ไม่ได้สร้างรายการซ้ำ)',
-                        ];
-                    } else {
-                        $_SESSION['wo_flash'] = [
-                            'type' => 'success',
-                            'msg'  => 'เพิ่มเข้าทะเบียนอุปกรณ์ใหม่ (' . $codeToUse . ') และผูกกับ ' . (string)$woRow['wo_number'] . ' เรียบร้อยแล้ว',
-                        ];
-                    }
-                } else {
-                    $_SESSION['wo_flash'] = [
-                        'type' => 'danger',
-                        'msg'  => 'ไม่สามารถสร้างรายการอุปกรณ์ได้ (กรุณาตรวจสอบรหัสเครื่องหรือหมวดหมู่)',
-                    ];
-                }
-/* PROMOTE_WO_STATUS_MSG_END */
+        if (!$woRow) {
+            throw new RuntimeException('ไม่พบใบแจ้งซ่อมที่ต้องการเพิ่มเข้าทะเบียนอุปกรณ์');
         }
+
+        if (!function_exists('cmms_can_promote_wo_to_asset') || !cmms_can_promote_wo_to_asset($actorUser, $woRow, $promHasAll, $promBranches)) {
+            throw new RuntimeException('ไม่มีสิทธิ์เพิ่มอุปกรณ์จากใบแจ้งซ่อมนี้หรืออยู่นอกขอบเขตสาขาที่ได้รับสิทธิ์');
+        }
+
+        /* PROMOTE_WO_STATUS_MSG_START */
+        $codeToUse = $customCode !== '' ? $customCode : trim((string)$woRow['title']);
+        if ($codeToUse === '') {
+            throw new RuntimeException('กรุณาระบุรหัสเครื่อง ชื่ออุปกรณ์ หรือ Serial');
+        }
+
+        $dupCheckAssetId = '';
+        $normCode = function_exists('normalizeAssetKey')
+            ? normalizeAssetKey($codeToUse)
+            : preg_replace('/[\s\-_]+/u', '', mb_strtolower(trim($codeToUse), 'UTF-8'));
+        $lowerCode = mb_strtolower(trim($codeToUse), 'UTF-8');
+        $woBranchVal = trim((string)($woRow['branch_id'] ?? ''));
+        if ($woBranchVal !== '') {
+            $stDup = $pdo->prepare("
+                SELECT id
+                FROM assets
+                WHERE organization_id = :org_id
+                  AND branch_id = :branch_id
+                  AND deleted_at IS NULL
+                  AND (
+                      LOWER(REPLACE(REPLACE(REPLACE(TRIM(asset_code), ' ', ''), '-', ''), '_', '')) = :norm_key
+                      OR LOWER(TRIM(name)) = :asset_name
+                  )
+                ORDER BY created_at ASC
+                LIMIT 1
+            ");
+            $stDup->execute([
+                ':org_id'     => (string)$woRow['organization_id'],
+                ':branch_id'  => $woBranchVal,
+                ':norm_key'   => $normCode,
+                ':asset_name' => $lowerCode,
+            ]);
+            $dupId = $stDup->fetchColumn();
+            if ($dupId !== false && $dupId !== null) {
+                $dupCheckAssetId = (string)$dupId;
+            }
+        }
+
+        $pdo->beginTransaction();
+        $newAssetId = findOrCreateAssetFromWorkOrder(
+            $pdo,
+            [
+                'save_machine_to_registry' => '1',
+                'asset_code'               => $codeToUse,
+                'serial_number'            => $codeToUse,
+                'title'                    => (string)$woRow['title'],
+                'description'              => (string)($woRow['description'] ?? ''),
+            ],
+            (string)$woRow['organization_id'],
+            (string)$woRow['branch_id'],
+            (isset($woRow['location_id']) && trim((string)$woRow['location_id']) !== '') ? (string)$woRow['location_id'] : null,
+            (string)($woRow['service_domain'] ?? 'general'),
+            (string)$woRow['wo_number']
+        );
+
+        if ($newAssetId === null || $newAssetId === '') {
+            throw new RuntimeException('ไม่สามารถสร้างรายการอุปกรณ์ได้ (กรุณาตรวจสอบรหัสเครื่องหรือหมวดหมู่)');
+        }
+
+        $updWo = $pdo->prepare("UPDATE work_orders SET asset_id = :aid, updated_at = NOW() WHERE id = :id");
+        $updWo->execute([':aid' => $newAssetId, ':id' => $woRow['id']]);
+        $pdo->commit();
+
+        if ($dupCheckAssetId !== '' && (string)$newAssetId === $dupCheckAssetId) {
+            $_SESSION['wo_flash'] = [
+                'type' => 'warning',
+                'msg'  => 'พบข้อมูลซ้ำในทะเบียนอุปกรณ์เดิม (' . $codeToUse . ') — ผูกกับใบแจ้งซ่อม ' . (string)$woRow['wo_number'] . ' เรียบร้อยแล้ว (ไม่ได้สร้างรายการซ้ำ)',
+            ];
+        } else {
+            $_SESSION['wo_flash'] = [
+                'type' => 'success',
+                'msg'  => 'เพิ่มเข้าทะเบียนอุปกรณ์ใหม่ (' . $codeToUse . ') และผูกกับ ' . (string)$woRow['wo_number'] . ' เรียบร้อยแล้ว',
+            ];
+        }
+        /* PROMOTE_WO_STATUS_MSG_END */
+    } catch (Throwable $e) {
+        if (isset($pdo) && ($pdo instanceof PDO) && $pdo->inTransaction()) {
+            $pdo->rollBack();
+        }
+        $_SESSION['wo_flash'] = [
+            'type' => 'danger',
+            'msg'  => $e->getMessage() !== '' ? $e->getMessage() : 'ไม่สามารถเพิ่มอุปกรณ์จากใบแจ้งซ่อมได้',
+        ];
     }
-    header('Location: work_orders.php');
+
+    if (function_exists('redirect_self_wo')) {
+        redirect_self_wo($promoteFilterQuery);
+    }
+    $qs = $promoteFilterQuery ? ('?' . http_build_query($promoteFilterQuery)) : '';
+    header('Location: work_orders.php' . $qs, true, 303);
     exit;
 }
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && (string)($_POST['action'] ?? '') === 'save_wo_schedule') {
@@ -851,6 +930,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
             $woNumber = 'WO-' . date('Ymd') . '-' . strtoupper(bin2hex(random_bytes(2)));
 
+            if (!$pdo->inTransaction()) {
+                $pdo->beginTransaction();
+            }
+
             /* USER_MACHINE_REGISTRY_LOGIC_START */
 require_once __DIR__ . '/includes/asset_registry.php';
 
@@ -922,7 +1005,6 @@ if ($issueSelection['error'] !== null) {
 if (!empty($issueSelection['issue_title_snapshot']) && trim((string)($title ?? '')) === '') {
     $title = $issueSelection['issue_title_snapshot'];
 }
-$pdo->beginTransaction();
 
             $insSql = 'INSERT INTO work_orders (
                 organization_id, branch_id, requester_user_id, asset_id, vehicle_id,
@@ -3066,6 +3148,7 @@ document.addEventListener('DOMContentLoaded', function () {
         <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
       </div>
       <div class="modal-body">
+        <input type="hidden" name="csrf_token" value="<?= h(csrf_token()) ?>">
         <input type="hidden" name="action" value="promote_wo_to_asset">
         <input type="hidden" name="wo_id" id="promoteWoId" value="">
         <div class="mb-2 small text-muted">

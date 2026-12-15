@@ -63,6 +63,7 @@ if ($orgId !== '') {
 }
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    verify_csrf();
     $action = trim((string)($_POST['action'] ?? ''));
 
     if (!$canManageAssets) {
@@ -72,6 +73,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     }
 
     try {
+        $pdo->beginTransaction();
         if ($action === 'create_asset') {
             $branchId = trim((string)($_POST['branch_id'] ?? ''));
             if ($branchId === '' && !empty($branches)) {
@@ -212,8 +214,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $del->execute([':id' => $assetId, ':org_id' => $orgId]);
 
             $_SESSION['cmms_assets_flash'] = ['type' => 'success', 'message' => 'ลบรายการออกจากทะเบียนเรียบร้อยแล้ว (ประวัติใบแจ้งซ่อมเดิมยังคงอยู่)'];
+        } else {
+            throw new RuntimeException('ไม่รองรับคำสั่งที่ร้องขอ');
+        }
+
+        if ($pdo->inTransaction()) {
+            $pdo->commit();
         }
     } catch (Throwable $e) {
+        if ($pdo->inTransaction()) {
+            $pdo->rollBack();
+        }
         $_SESSION['cmms_assets_flash'] = ['type' => 'danger', 'message' => $e->getMessage()];
     }
 
@@ -234,6 +245,19 @@ if ($orgId !== '') {
     $whereSql .= " AND a.organization_id = :org_id";
     $params[':org_id'] = $orgId;
 }
+if (!$hasAllBranches) {
+    if (count($allowedBranches) > 0) {
+        $brPlaceholders = [];
+        foreach ($allowedBranches as $bIdx => $bId) {
+            $ph = ':list_br_' . $bIdx;
+            $brPlaceholders[] = $ph;
+            $params[$ph] = (string)$bId;
+        }
+        $whereSql .= " AND a.branch_id IN (" . implode(',', $brPlaceholders) . ")";
+    } else {
+        $whereSql .= " AND 1 = 0";
+    }
+}
 if ($categoryIdFilter !== '') {
     $whereSql .= " AND a.category_id = :category_id";
     $params[':category_id'] = $categoryIdFilter;
@@ -244,7 +268,7 @@ if ($status !== '') {
 }
 
 if ($q !== '') {
-    $sql .= " AND (a.asset_code ILIKE :q OR a.name ILIKE :q OR COALESCE(a.serial_number, '') ILIKE :q OR COALESCE(a.brand, '') ILIKE :q OR COALESCE(ac.name, '') ILIKE :q)";
+    $whereSql .= " AND (a.asset_code ILIKE :q OR a.name ILIKE :q OR COALESCE(a.serial_number, '') ILIKE :q OR COALESCE(a.brand, '') ILIKE :q OR COALESCE(ac.name, '') ILIKE :q)";
     $params[':q'] = '%' . $q . '%';
 }
 
@@ -445,6 +469,7 @@ if ($historyAssetId !== '' && $orgId !== '' && isset($pdo) && $pdo instanceof PD
                     data-notes="<?= h((string)($a['notes'] ?? '')) ?>"
                   >แก้ไข</button>
                   <form method="post" class="d-inline" onsubmit="return confirm('ยืนยันการลบรายการนี้ออกจากทะเบียนหรือไม่?');">
+                    <input type="hidden" name="csrf_token" value="<?= h(csrf_token()) ?>">
                     <input type="hidden" name="action" value="soft_delete_asset">
                     <input type="hidden" name="asset_id" value="<?= h((string)($a['id'] ?? '')) ?>">
                     <button type="submit" class="btn btn-sm btn-outline-danger">ลบ</button>
@@ -572,6 +597,7 @@ if ($historyAssetId !== '' && $orgId !== '' && isset($pdo) && $pdo instanceof PD
   <div class="modal-dialog modal-lg">
     <div class="modal-content">
       <form method="post">
+        <input type="hidden" name="csrf_token" value="<?= h(csrf_token()) ?>">
         <input type="hidden" name="action" value="create_asset">
         <div class="modal-header">
           <h5 class="modal-title">เพิ่มอุปกรณ์ / ยานพาหนะใหม่</h5>
@@ -662,6 +688,7 @@ if ($historyAssetId !== '' && $orgId !== '' && isset($pdo) && $pdo instanceof PD
   <div class="modal-dialog modal-lg">
     <div class="modal-content">
       <form method="post">
+        <input type="hidden" name="csrf_token" value="<?= h(csrf_token()) ?>">
         <input type="hidden" name="action" value="update_asset">
         <input type="hidden" name="asset_id" id="editAssetId">
         <div class="modal-header">
@@ -739,7 +766,13 @@ document.querySelectorAll('.btn-edit-asset').forEach(function (btn) {
 </script>
 <script>
 (function () {
-  const existingAssets = [];
+  const existingAssets = <?= json_encode(array_map(static function ($row) {
+      return [
+          'asset_code'    => mb_strtolower(trim((string)($row['asset_code'] ?? '')), 'UTF-8'),
+          'serial_number' => mb_strtolower(trim((string)($row['serial_number'] ?? '')), 'UTF-8'),
+          'name'          => (string)($row['name'] ?? ''),
+      ];
+  }, $allOrgAssetCodes ?? []), JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT) ?>;
   const modalEl = document.getElementById('createAssetModal');
   if (!modalEl) return;
 
