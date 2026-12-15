@@ -70,6 +70,7 @@ $branchId = trim((string)($_GET['branch_id'] ?? ''));
 $category = trim((string)($_GET['category'] ?? ''));
 $status   = trim((string)($_GET['status'] ?? ''));
 $q        = trim((string)($_GET['q'] ?? ''));
+$orgFilter = trim((string)($_SESSION['organization_id'] ?? $_SESSION['org_id'] ?? $_GET['organization_id'] ?? ''));
 
 $rows = [];
 $dbError = '';
@@ -83,6 +84,7 @@ if ($pdo instanceof PDO) {
                     COALESCE(NULLIF(TRIM(wo.title), ''), COALESCE(NULLIF(TRIM(wo.description), ''), '')) AS title,
                     COALESCE(NULLIF(TRIM(wo.priority), ''), 'normal') AS priority,
                     COALESCE(NULLIF(TRIM(wo.status), ''), '') AS status,
+                    COALESCE(wo.total_cost, wo.actual_cost, wo.estimated_cost, wo.cost, 0) AS cost_amount,
                     COALESCE(wo.due_at, wo.started_at, wo.created_at) AS due_at,
                     wo.branch_id AS branch_id
                 FROM work_orders wo
@@ -90,7 +92,11 @@ if ($pdo instanceof PDO) {
                 WHERE wo.deleted_at IS NULL";
         $woParams = [];
 
-        if ($branchId !== '' && strtolower($branchId) !== 'all' && ctype_digit($branchId)) {
+        if ($orgFilter !== '') {
+            $woSql .= " AND wo.organization_id::text = :org_id";
+            $woParams[':org_id'] = $orgFilter;
+        }
+                if ($branchId !== '' && strtolower($branchId) !== 'all' && ctype_digit($branchId)) {
             $woSql .= " AND wo.branch_id = :branch_id";
             $woParams[':branch_id'] = (int)$branchId;
         }
@@ -126,7 +132,11 @@ if ($pdo instanceof PDO) {
                 WHERE 1=1";
         $evParams = [];
 
-        if ($branchId !== '' && strtolower($branchId) !== 'all' && ctype_digit($branchId)) {
+        if ($orgFilter !== '') {
+            $woSql .= " AND wo.organization_id::text = :org_id";
+            $woParams[':org_id'] = $orgFilter;
+        }
+                if ($branchId !== '' && strtolower($branchId) !== 'all' && ctype_digit($branchId)) {
             $evSql .= " AND ev.branch_id = :branch_id";
             $evParams[':branch_id'] = (int)$branchId;
         }

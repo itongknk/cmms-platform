@@ -11,6 +11,7 @@ function suggestAssetType(string $code, string $title, string $desc, string $dom
 {
     $haystack = mb_strtolower($code . ' ' . $title . ' ' . $desc . ' ' . $domain, 'UTF-8');
     $rules = [
+        'vehicle'         => ['vehicle', 'car', 'truck', 'van', 'pickup', 'fleet', 'รถ', 'รถยนต์', 'กระบะ', 'รถบรรทุก', 'รถตู้', 'ทะเบียน'],
         'pos_terminal'    => ['pos', 'edc', 'cashier', 'แคชเชียร์', 'เครื่องคิดเงิน'],
         'receipt_printer' => ['printer', 'slip', 'ใบเสร็จ', 'สลิป', 'เครื่องพิมพ์'],
         'barcode_scanner' => ['scanner', 'barcode', 'บาร์โค้ด', 'สแกน'],
@@ -40,7 +41,7 @@ function resolveAssetCategoryId(PDO $pdo, string $orgId, string $domain, string 
         return $val ? (string)$val : null;
     }
 
-    $stmt = $pdo->prepare("SELECT id, name, code FROM asset_categories WHERE organization_id = :org_id ORDER BY id ASC");
+    $stmt = $pdo->prepare("SELECT id, name, code FROM asset_categories WHERE organization_id = :org_id AND deleted_at IS NULL ORDER BY id ASC");
     $stmt->execute([':org_id' => $orgId]);
     $cats = $stmt->fetchAll(PDO::FETCH_ASSOC);
     if (!$cats) {
@@ -49,12 +50,29 @@ function resolveAssetCategoryId(PDO $pdo, string $orgId, string $domain, string 
 
     $type = suggestAssetType($code, $title, $desc, $domain);
     $haystack = mb_strtolower($type . ' ' . $domain . ' ' . $code . ' ' . $title, 'UTF-8');
+
     foreach ($cats as $c) {
-        $label = mb_strtolower((string)($c['name'] ?? '') . ' ' . (string)($c['code'] ?? ''), 'UTF-8');
-        if ($label !== '' && (mb_strpos($haystack, $label, 0, 'UTF-8') !== false || ($type !== 'other' && mb_strpos($label, explode('_', $type)[0], 0, 'UTF-8') !== false))) {
+        $catCode  = mb_strtolower(trim((string)($c['code'] ?? '')), 'UTF-8');
+        $catName  = mb_strtolower(trim((string)($c['name'] ?? '')), 'UTF-8');
+        $label    = trim($catCode . ' ' . $catName);
+        $typeHead = explode('_', $type)[0];
+
+        if ($type === 'vehicle' && ($catCode === 'vehicle' || mb_strpos($label, 'vehicle', 0, 'UTF-8') !== false || mb_strpos($label, 'รถ', 0, 'UTF-8') !== false || mb_strpos($label, 'ยานพาหนะ', 0, 'UTF-8') !== false)) {
+            return (string)$c['id'];
+        }
+
+        if ($label !== '' && (mb_strpos($haystack, $label, 0, 'UTF-8') !== false || ($type !== 'other' && $typeHead !== '' && mb_strpos($label, $typeHead, 0, 'UTF-8') !== false))) {
             return (string)$c['id'];
         }
     }
+
+    foreach ($cats as $c) {
+        $catCode = mb_strtolower(trim((string)($c['code'] ?? '')), 'UTF-8');
+        if (in_array($catCode, ['other_asset', 'other', 'general'], true)) {
+            return (string)$c['id'];
+        }
+    }
+
     return (string)$cats[0]['id'];
 }
 

@@ -518,10 +518,37 @@ if (!empty($_SESSION['wo_flash']) && is_array($_SESSION['wo_flash'])) {
 
 $hasAllBranches = !empty($user['has_all_branches']);
 $allowedBranchIds = array_values(array_filter(array_map('strval', (array) ($user['branch_ids'] ?? []))));
-$woRoleCodes = array_map(
+$woRoleCodes = array_values(array_unique(array_filter(array_map(
     static fn($r): string => strtolower(trim((string) $r)),
-    (array) ($user['role_codes'] ?? [])
-);
+    array_merge(
+        (array) ($user['role_codes'] ?? []),
+        (array) ($_SESSION['user_roles'] ?? []),
+        (array) ($_SESSION['cmms_user']['role_codes'] ?? []),
+        [
+            $user['role'] ?? '',
+            $user['user_role'] ?? '',
+            $_SESSION['user_role'] ?? '',
+            $_SESSION['cmms_user']['role'] ?? '',
+        ]
+    )
+), static fn(string $v): bool => $v !== '')));
+if (empty($woRoleCodes) && isset($pdo) && $pdo instanceof PDO) {
+    $__roleUid = trim((string) ($user['id'] ?? $_SESSION['user_id'] ?? $_SESSION['cmms_user']['id'] ?? ''));
+    if ($__roleUid !== '') {
+        try {
+            $__urStmt = $pdo->prepare("SELECT LOWER(COALESCE(r.code, '')) FROM public.user_roles ur JOIN public.roles r ON r.id = ur.role_id WHERE ur.user_id::text = :uid");
+            $__urStmt->execute(['uid' => $__roleUid]);
+            foreach ($__urStmt->fetchAll(PDO::FETCH_COLUMN) ?: [] as $__rc) {
+                $__rcNorm = strtolower(trim((string) $__rc));
+                if ($__rcNorm !== '' && !in_array($__rcNorm, $woRoleCodes, true)) {
+                    $woRoleCodes[] = $__rcNorm;
+                }
+            }
+        } catch (Throwable $__urErr) {
+            error_log('[WO_ROLE_LOOKUP] ' . $__urErr->getMessage());
+        }
+    }
+}
 $woPerms = array_map(
     static fn($p): string => strtolower(trim((string) $p)),
     (array) ($user['permissions'] ?? [])
@@ -659,14 +686,36 @@ foreach ($branches as $b) {
 $assets = [];
 if (table_exists_wo($pdo, 'assets')) {
     $aCols = get_columns_wo($pdo, 'assets');
-    $labelExpr = isset($aCols['asset_code']) && isset($aCols['name'])
-        ? "COALESCE(asset_code || ' - ' || name, name, id::text)"
-        : 'COALESCE(id::text)';
-    $bCol = isset($aCols['branch_id']) ? 'branch_id' : 'NULL::uuid AS branch_id';
-    $dCol = isset($aCols['service_domain']) ? "COALESCE(service_domain, 'facility')" : "'facility'";
-    $aSql = "SELECT id, {$bCol}, {$dCol} AS service_domain, {$labelExpr} AS label FROM assets WHERE organization_id = :org";
+    $hasCatTable = table_exists_wo($pdo, 'asset_categories');
+    $hasCatCol = isset($aCols['category_id']);
+    $joinSql = '';
+    $catCodeExpr = '';
+    $catNameExpr = '';
+    $domExpr = isset($aCols['service_domain']) ? "COALESCE(a.service_domain::text, 'general')" : "'general'";
+    if ($hasCatTable && $hasCatCol) {
+        $cCols = get_columns_wo($pdo, 'asset_categories');
+        $joinSql = ' LEFT JOIN asset_categories ac ON ac.id = a.category_id';
+        if (isset($cCols['deleted_at'])) {
+            $joinSql .= ' AND ac.deleted_at IS NULL';
+        }
+        $catCodeExpr = isset($cCols['code']) ? "COALESCE(ac.code::text, '')" : '';
+        $catNameExpr = isset($cCols['name']) ? "COALESCE(ac.name::text, '')" : '';
+        if (isset($cCols['domain_type'])) {
+    $domExpr = isset($aCols['service_domain']) ? "COALESCE(a.service_domain::text, 'general')" : "'general'";
+        }
+    }
+    $codeCol = isset($aCols['asset_code']) ? 'a.asset_code::text' : 'NULL::text';
+    $nameCol = isset($aCols['name']) ? 'a.name::text' : 'NULL::text';
+    $baseLabelExpr = (isset($aCols['asset_code']) && isset($aCols['name']))
+        ? "COALESCE(NULLIF(TRIM({$codeCol}), '') || ' - ' || NULLIF(TRIM({$nameCol}), ''), NULLIF(TRIM({$nameCol}), ''), NULLIF(TRIM({$codeCol}), ''), a.id::text)"
+        : 'COALESCE(a.name::text, a.asset_code::text, a.id::text)';
+    $labelExpr = ($hasCatTable && $hasCatCol)
+        ? "CASE WHEN {$catNameExpr} <> '' THEN {$baseLabelExpr} || ' [' || {$catNameExpr} || ']' ELSE {$baseLabelExpr} END"
+        : $baseLabelExpr;
+    $bCol = isset($aCols['branch_id']) ? 'a.branch_id' : 'NULL::uuid AS branch_id';
+    $aSql = "SELECT a.id, {$bCol}, {$domExpr} AS service_domain, {$catCodeExpr} AS category_code, {$catNameExpr} AS category_name, {$labelExpr} AS label FROM assets a{$joinSql} WHERE a.organization_id = :org";
     if (isset($aCols['deleted_at'])) {
-        $aSql .= ' AND deleted_at IS NULL';
+        $aSql .= ' AND a.deleted_at IS NULL';
     }
     $aSql .= ' ORDER BY label ASC LIMIT 500';
     $aStmt = $pdo->prepare($aSql);
@@ -1056,18 +1105,31 @@ $pdo->beginTransaction();
                     notify_assignee_users_by_domain_branch($orgId, $accBranchId, $accDomain, $acceptMsg, $accSkipIds);
                 }
                 $accReqUid = trim((string) ($woRow['requester_user_id'] ?? $woRow['requester_id'] ?? $woRow['requester_uid'] ?? ''));
-                if ($accReqUid !== '' && function_exists('notify_user_by_id_line')) {
+                if ($accReqUid !== '' && (function_exists('notify_user_by_id_line_flex') || function_exists('notify_user_by_id_line'))) {
                     $baseUrl = function_exists('detect_public_base_url_wo') ? detect_public_base_url_wo() : '';
+                    $accTargetWoId = trim((string) ($woRow['id'] ?? $woId));
+                    $accDetailUrl = ($baseUrl !== '' ? $baseUrl : '') . '/work_orders.php' . ($accTargetWoId !== '' ? ('?wo_id=' . rawurlencode($accTargetWoId)) : '');
+                    $accFlexPayload = [
+                        'wo_number'    => $accWoNum,
+                        'title'        => $accTitle,
+                        'status_label' => 'กำลังซ่อม (In Progress)',
+                        'actor_name'   => $actorName,
+                        'detail_url'   => $accDetailUrl,
+                    ];
                     $accReqMsg = function_exists('build_requester_wo_status_message')
-                        ? build_requester_wo_status_message([
-                            'wo_number'    => $accWoNum,
-                            'title'        => $accTitle,
-                            'status_label' => 'กำลังซ่อม (In Progress)',
-                            'actor_name'   => $actorName,
-                            'detail_url'   => $baseUrl !== '' ? ($baseUrl . '/work_orders.php') : '/work_orders.php',
-                        ])
+                        ? build_requester_wo_status_message($accFlexPayload)
                         : $acceptMsg;
-                    $reqRes = notify_user_by_id_line($orgId, $accReqUid, $accReqMsg);
+                    if (function_exists('notify_user_by_id_line_flex') && function_exists('build_requester_wo_status_flex')) {
+                        $reqRes = notify_user_by_id_line_flex(
+                            $orgId,
+                            $accReqUid,
+                            build_requester_wo_status_flex($accFlexPayload),
+                            "อัปเดตสถานะใบแจ้งซ่อม {$accWoNum}: กำลังซ่อม (In Progress)",
+                            $accReqMsg
+                        );
+                    } else {
+                        $reqRes = notify_user_by_id_line($orgId, $accReqUid, $accReqMsg);
+                    }
                     if (is_array($reqRes) && empty($reqRes['ok']) && empty($reqRes['skipped'])) {
                         error_log('accept_work_order requester LINE failed: ' . json_encode($reqRes, JSON_UNESCAPED_UNICODE));
                     }
@@ -1087,6 +1149,93 @@ $pdo->beginTransaction();
         }
     }
     redirect_self_wo($returnFilterQuery);
+}
+
+if ($action === 'decide_cost_approval') {
+    if (!function_exists('can_approve_work_order_cost_row')) {
+        function can_approve_work_order_cost_row(array $woRow, bool $canApprove, bool $hasAllBranches, array $allowedBranchIds): bool {
+            if (!$canApprove) { return false; }
+            if ($hasAllBranches) { return true; }
+            $bid = trim((string) ($woRow['branch_id'] ?? ''));
+            return $bid !== '' && in_array($bid, $allowedBranchIds, true);
+        }
+    }
+    $canApproveWorkOrderCost = (bool) ($canApproveWorkOrderCost ?? false) || (bool) array_intersect($woRoleCodes ?? [], ['system_admin', 'central_maint_mgr', 'regional_manager', 'branch_manager', 'executive', 'executive_auditor', 'exec', 'director', 'ceo', 'gm', 'general_manager', 'vp']);
+    $woId = trim((string) ($_POST['wo_id'] ?? ''));
+    $rawDecision = strtolower(trim((string) ($_POST['decision'] ?? $_POST['cost_decision'] ?? '')));
+if (in_array($rawDecision, ['approve', 'approved', 'ok', 'yes'], true)) {
+    $decision = 'approve';
+} elseif (in_array($rawDecision, ['revise', 'revision', 'revision_requested', 'reject', 'rejected'], true)) {
+    $decision = 'revise';
+} else {
+    $decision = $rawDecision;
+}
+    $approvalNote = trim((string) ($_POST['approval_note'] ?? ''));
+    if ($woId === '') { throw new RuntimeException('ไม่พบรหัสใบแจ้งซ่อม'); }
+    if (!in_array($decision, ['approve', 'revise'], true)) { throw new RuntimeException('ตัวเลือกการพิจารณาค่าใช้จ่ายไม่ถูกต้อง'); }
+    if ($decision === 'revise' && $approvalNote === '') { throw new RuntimeException('กรุณาระบุเหตุผลหรือสิ่งที่ต้องการให้ทบทวน'); }
+    $curStmt = $pdo->prepare('SELECT * FROM work_orders WHERE id::text = :id AND organization_id::text = :org AND deleted_at IS NULL LIMIT 1');
+    $curStmt->execute(['id' => $woId, 'org' => $orgId]);
+    $woRow = $curStmt->fetch(PDO::FETCH_ASSOC);
+    if (!$woRow) { throw new RuntimeException('ไม่พบใบแจ้งซ่อม'); }
+    if (!can_approve_work_order_cost_row($woRow, $canApproveWorkOrderCost, $hasAllBranches, $allowedBranchIds)) {
+        throw new RuntimeException('ไม่มีสิทธิ์อนุมัติค่าใช้จ่ายของใบแจ้งซ่อมนี้หรืออยู่นอกขอบเขตสาขาที่ได้รับสิทธิ์');
+    }
+    $currentCost = 0.0;
+    foreach (['total_cost', 'repair_cost', 'actual_cost', 'cost'] as $cCol) {
+        if (isset($woRow[$cCol]) && is_numeric($woRow[$cCol])) {
+            $currentCost = round((float) $woRow[$cCol], 2);
+            break;
+        }
+    }
+    if ($currentCost <= 0) { throw new RuntimeException('ใบแจ้งซ่อมนี้ยังไม่มีรายการค่าใช้จ่ายที่ต้องพิจารณา'); }
+    $curStatus = strtolower(trim((string) ($woRow['status'] ?? 'submitted')));
+    $actorId = trim((string) ($userId ?? $user['id'] ?? ''));
+    $decisionTag = ($decision === 'approve') ? 'cost_approved' : 'cost_revision_requested';
+    $decisionLabel = ($decision === 'approve') ? 'อนุมัติค่าใช้จ่ายแล้ว' : 'ขอทบทวนค่าใช้จ่าย';
+    $logNote = "[$decisionTag] $decisionLabel (" . number_format($currentCost, 2) . " บาท)" . ($approvalNote !== '' ? " — $approvalNote" : '');
+    $pdo->beginTransaction();
+    try {
+        $pdo->prepare('UPDATE work_orders SET updated_at = NOW() WHERE id::text = :id')->execute(['id' => (string) $woRow['id']]);
+        if (table_exists_wo($pdo, 'work_order_status_logs')) {
+            $logCols = get_columns_wo($pdo, 'work_order_status_logs');
+            if (isset($logCols['to_status'])) {
+                $insLogSql = 'INSERT INTO work_order_status_logs (work_order_id, from_status, to_status, changed_by, comment';
+                $insLogVals = 'VALUES (:wo_id, :from_st, :to_st, :uid, :note';
+                $logParams = ['wo_id' => (string) $woRow['id'], 'from_st' => $curStatus, 'to_st' => $curStatus, 'uid' => $actorId !== '' ? $actorId : null, 'note' => $logNote];
+                if (isset($logCols['total_cost'])) {
+                    $insLogSql .= ', total_cost';
+                    $insLogVals .= ', :log_cost';
+                    $logParams['log_cost'] = $currentCost;
+                }
+                $insLogSql .= ') ' . $insLogVals . ')';
+                $pdo->prepare($insLogSql)->execute($logParams);
+            }
+        }
+        $pdo->commit();
+    } catch (Throwable $e) {
+        if ($pdo->inTransaction()) { $pdo->rollBack(); }
+        throw $e;
+    }
+    if (function_exists('write_audit')) {
+        write_audit($orgId, (string) ($woRow['branch_id'] ?? ''), $actorId !== '' ? $actorId : null, $decision === 'approve' ? 'work_order.cost_approved' : 'work_order.cost_revision_requested', 'work_orders', (string) $woRow['id'], ['cost_decision_state' => 'pending', 'total_cost' => $currentCost], array_filter(['cost_decision_state' => $decision === 'approve' ? 'approved' : 'revision_requested', 'total_cost' => $currentCost, 'approval_note' => $approvalNote !== '' ? $approvalNote : null], static fn($v) => $v !== null));
+    }
+        if (function_exists('notify_cost_approval_decided')) {
+        try {
+            $notifyOrgId = (string) ($woRow['organization_id'] ?? $orgId ?? '');
+            $notifyWoData = $woRow;
+            $notifyWoData['total_cost'] = $currentCost;
+            $notifyActor = (string) ($user['full_name'] ?? $user['name'] ?? $user['username'] ?? 'ผู้พิจารณา');
+            $focusUrl = function_exists('detect_public_base_url_wo')
+                ? (detect_public_base_url_wo() . '/work_orders.php?wo_id=' . urlencode((string) ($woRow['id'] ?? $woId)) . '&focus_approval=1')
+                : '';
+            notify_cost_approval_decided($notifyOrgId, $notifyWoData, $decision, $approvalNote, $focusUrl, $notifyActor);
+        } catch (Throwable $notifyErr) {
+            error_log('[COST_APPROVAL_DECIDE_LINE_NOTIFY] ' . $notifyErr->getMessage());
+        }
+    }
+    $_SESSION['wo_flash'] = ['type' => 'success', 'msg' => "$decisionLabel สำหรับใบแจ้งซ่อม {$woRow['wo_number']} เรียบร้อยแล้ว"];
+    redirect_self_wo();
 }
 
 if ($action === 'update_status') {
@@ -1203,6 +1352,36 @@ $pdo->beginTransaction();
     }
     $pdo->commit();
 
+    if (strtolower(trim((string) ($_POST['cost_request_mode'] ?? ''))) === 'request_approval') {
+        if (table_exists_wo($pdo, 'work_order_status_logs')) {
+            $reqLogCols = get_columns_wo($pdo, 'work_order_status_logs');
+            if (isset($reqLogCols['to_status'])) {
+                $reqCostVal = $hasCostInput ? $parsedCost : (float) ($woRow['total_cost'] ?? $woRow['repair_cost'] ?? $woRow['actual_cost'] ?? $woRow['cost'] ?? 0);
+                $reqNoteText = '[cost_approval_requested] ส่งขออนุมัติค่าใช้จ่าย (' . number_format($reqCostVal, 2) . ' บาท)' . ($repairNote !== '' ? ' — ' . $repairNote : '');
+                $reqSql = 'INSERT INTO work_order_status_logs (work_order_id, from_status, to_status, changed_by, comment';
+                $reqVals = 'VALUES (:wo_id, :from_st, :to_st, :uid, :note';
+                $reqParams = ['wo_id' => (string) $woRow['id'], 'from_st' => $oldStatus, 'to_st' => $newStatus, 'uid' => $userId !== '' ? $userId : null, 'note' => $reqNoteText];
+                if (isset($reqLogCols['total_cost']) && $reqCostVal > 0) { $reqSql .= ', total_cost'; $reqVals .= ', :log_cost'; $reqParams['log_cost'] = $reqCostVal; }
+                $reqSql .= ') ' . $reqVals . ')';
+                $pdo->prepare($reqSql)->execute($reqParams);
+            }
+        }
+        if (function_exists('notify_cost_approval_requested')) {
+            try {
+                $notifyOrgId = (string) ($woRow['organization_id'] ?? $orgId ?? '');
+                $notifyWoData = $woRow;
+                $resolvedReqCost = $hasCostInput ? $parsedCost : (float) ($woRow['total_cost'] ?? $woRow['repair_cost'] ?? $woRow['actual_cost'] ?? $woRow['cost'] ?? 0);
+                if ($resolvedReqCost > 0) { $notifyWoData['total_cost'] = $resolvedReqCost; }
+                if ($repairNote !== '') { $notifyWoData['repair_note'] = $repairNote; }
+                $notifyActor = (string) ($actorName ?? ($user['full_name'] ?? $user['username'] ?? 'ผู้ใช้งาน'));
+                $focusUrl = detect_public_base_url_wo() . '/work_orders.php?wo_id=' . urlencode((string) ($woRow['id'] ?? $woId)) . '&focus_approval=1';
+                notify_cost_approval_requested($notifyOrgId, $notifyWoData, $focusUrl, $notifyActor);
+            } catch (Throwable $notifyErr) {
+                error_log('[COST_APPROVAL_LINE_NOTIFY] ' . $notifyErr->getMessage());
+            }
+        }
+    }
+
     write_audit(
         $orgId,
         (string) $woRow['branch_id'],
@@ -1233,18 +1412,32 @@ $pdo->beginTransaction();
     }
 
     $requesterUid = (string) ($woRow['requester_user_id'] ?? '');
-    if ($requesterUid !== '' && function_exists('notify_user_by_id_line')) {
-        $baseUrl = detect_public_base_url_wo();
+    if ($requesterUid !== '' && (function_exists('notify_user_by_id_line_flex') || function_exists('notify_user_by_id_line'))) {
+        $baseUrl = function_exists('detect_public_base_url_wo') ? detect_public_base_url_wo() : '';
+        $targetWoId = trim((string) ($woRow['id'] ?? $woId));
+        $reqDetailUrl = ($baseUrl !== '' ? $baseUrl : '') . '/work_orders.php' . ($targetWoId !== '' ? ('?wo_id=' . rawurlencode($targetWoId)) : '');
+        $reqFlexPayload = [
+            'wo_number'    => (string) $woRow['wo_number'],
+            'title'        => (string) $woRow['title'],
+            'status_label' => $statusLabel,
+            'actor_name'   => $actorName,
+            'note'         => $repairNote,
+            'detail_url'   => $reqDetailUrl,
+        ];
         $reqStatusMsg = function_exists('build_requester_wo_status_message')
-            ? build_requester_wo_status_message([
-                'wo_number'    => (string) $woRow['wo_number'],
-                'title'        => (string) $woRow['title'],
-                'status_label' => $statusLabel,
-                'actor_name'   => $actorName,
-                'detail_url'   => $baseUrl . '/work_orders.php',
-            ])
+            ? build_requester_wo_status_message($reqFlexPayload)
             : $statusMsg;
-        notify_user_by_id_line($orgId, $requesterUid, $reqStatusMsg);
+        if (function_exists('notify_user_by_id_line_flex') && function_exists('build_requester_wo_status_flex')) {
+            notify_user_by_id_line_flex(
+                $orgId,
+                $requesterUid,
+                build_requester_wo_status_flex($reqFlexPayload),
+                "อัปเดตสถานะใบแจ้งซ่อม {$woRow['wo_number']}: {$statusLabel}",
+                $reqStatusMsg
+            );
+        } elseif (function_exists('notify_user_by_id_line')) {
+            notify_user_by_id_line($orgId, $requesterUid, $reqStatusMsg);
+        }
     }
 
     $flashParts = ["อัปเดตสถานะใบแจ้งซ่อม {$woRow['wo_number']} เป็น {$statusLabel} เรียบร้อยแล้ว"];
@@ -1280,7 +1473,7 @@ $rawDateTo = trim((string) ($_GET['date_to'] ?? ''));
 $filterDateFrom = preg_match('/^\d{4}-\d{2}-\d{2}$/', $rawDateFrom) ? $rawDateFrom : '';
 $filterDateTo = preg_match('/^\d{4}-\d{2}-\d{2}$/', $rawDateTo) ? $rawDateTo : '';
 
-        $listSql = "SELECT wo.id, wo.wo_number, wo.branch_id, wo.asset_id, wo.requester_user_id, wo.service_domain, wo.priority, wo.status, wo.title, wo.description, wo.created_at,
+        $listSql = "SELECT wo.id, wo.wo_number, wo.branch_id, wo.asset_id, wo.requester_user_id, wo.service_domain, wo.priority, wo.status, wo.title, wo.description, wo.actual_cost, wo.created_at,
                        a.asset_code, a.name AS asset_name,
                        b.code AS branch_code, b.name AS branch_name,
                        COALESCE(e.full_name, u.username, '-') AS requester_name,
@@ -1390,7 +1583,31 @@ foreach ($workOrders as $woCntRow) {
     }
 }
 
-$visibleWorkOrders = array_values(array_filter($workOrders, static function (array $row) use ($viewMode, $activeStatuses, $doneStatuses, $filterStatus): bool {
+$filterCostApproval = strtolower(trim((string) ($_GET['cost_approval'] ?? '')));
+$costApprovalMetaByWoId = [];
+if (!empty($workOrders) && function_exists('table_exists_wo') && table_exists_wo($pdo, 'work_order_status_logs')) {
+    $__allWoIds = array_values(array_unique(array_filter(array_map(static fn($r) => trim((string) ($r['id'] ?? '')), $workOrders))));
+    if (!empty($__allWoIds)) {
+        $__ph = implode(',', array_fill(0, count($__allWoIds), '?'));
+        $__logStmt = $pdo->prepare("SELECT work_order_id, comment, created_at FROM work_order_status_logs WHERE work_order_id::text IN ({$__ph}) AND (comment LIKE '[cost_approved]%' OR comment LIKE '[cost_revision_requested]%' OR comment LIKE '[cost_approval_requested]%') ORDER BY created_at DESC");
+        $__logStmt->execute($__allWoIds);
+        foreach ($__logStmt->fetchAll(PDO::FETCH_ASSOC) as $__lg) {
+            $__wk = trim((string) ($__lg['work_order_id'] ?? ''));
+            if ($__wk === '' || isset($costApprovalMetaByWoId[$__wk])) { continue; }
+            $__cm = trim((string) ($__lg['comment'] ?? ''));
+            $__st = 'pending';
+            if (str_starts_with($__cm, '[cost_approved]')) { $__st = 'approved'; }
+            elseif (str_starts_with($__cm, '[cost_revision_requested]')) { $__st = 'revision_requested'; }
+            elseif (str_starts_with($__cm, '[cost_approval_requested]')) { $__st = 'pending'; }
+            $__nt = '';
+            if (preg_match('/—\s*(.+)$/u', $__cm, $__m)) { $__nt = trim((string) $__m[1]); }
+            $costApprovalMetaByWoId[$__wk] = ['status' => $__st, 'note' => $__nt];
+        }
+    }
+}
+
+$visibleWorkOrders = array_values(array_filter($workOrders, static function (array $row) use ($viewMode, $activeStatuses, $doneStatuses, $filterStatus, $filterCostApproval, $costApprovalMetaByWoId): bool {
+    if ($filterCostApproval === 'pending') { $__rid = trim((string) ($row['id'] ?? '')); if ($__rid === '' || strtolower(trim((string) ($costApprovalMetaByWoId[$__rid]['status'] ?? ''))) !== 'pending') { return false; } }
     $st = strtolower((string) ($row['status'] ?? 'submitted'));
     if ($filterStatus !== '') {
         return true;
@@ -1647,7 +1864,7 @@ foreach ($workOrders as $rowItem) {
               <select name="asset_id" id="assetSelect" class="form-select">
                 <option value="">-- ไม่ระบุ / กรอกข้อมูลเครื่องเองด้านข้าง --</option>
                 <?php foreach ($assets as $a): ?>
-                  <option value="<?= h((string) $a['id']) ?>" data-branch="<?= h((string) ($a['branch_id'] ?? '')) ?>">
+                  <option value="<?= h((string) $a['id']) ?>" data-branch="<?= h((string) ($a['branch_id'] ?? '')) ?>" data-domain="<?= h(strtolower((string) ($a['service_domain'] ?? ''))) ?>" data-category-code="<?= h(strtolower((string) ($a['category_code'] ?? ''))) ?>">
                     <?= h((string) $a['label']) ?>
                   </option>
                 <?php endforeach; ?>
@@ -1678,7 +1895,22 @@ foreach ($workOrders as $rowItem) {
           </div>
 
           <!-- USER_MACHINE_REGISTRY_UI_START -->
-<div class="border border-primary-subtle bg-primary-subtle bg-opacity-25 rounded-2 px-3 py-2 mb-3"><div class="form-check mb-0"><input class="form-check-input border-primary" type="checkbox" name="save_machine_to_registry" value="1" id="saveMachineToRegistry"><label class="form-check-label small fw-semibold text-primary-emphasis" for="saveMachineToRegistry">บันทึกอุปกรณ์ที่ไม่มีในระบบลงทะเบียนอัตโนมัติ</label></div></div>
+<div class="border border-primary-subtle bg-primary-subtle bg-opacity-25 rounded-2 px-3 py-2 mb-3">
+  <div class="form-check mb-1">
+    <input class="form-check-input border-primary" type="checkbox" name="save_machine_to_registry" value="1" id="saveMachineToRegistry">
+    <label class="form-check-label small fw-semibold text-primary-emphasis" for="saveMachineToRegistry">
+      บันทึกอุปกรณ์ที่ไม่มีในระบบลงทะเบียนอัตโนมัติ
+    </label>
+  </div>
+  <div class="small text-muted ps-4">
+    <div>คำแนะนำการจัดหมวดอัตโนมัติ (อ้างอิงจากรหัส/ชื่อ/รายละเอียด):</div>
+    <ul class="mb-0 mt-1 ps-3">
+      <li><strong>รถยนต์ / ยานพาหนะ:</strong> ใส่คำว่า รถ, รถยนต์, กระบะ, รถบรรทุก, รถตู้ หรือเลขทะเบียน/ยี่ห้อรถ</li>
+      <li><strong>ไอที / อุปกรณ์ร้าน:</strong> ใส่คำว่า POS, เครื่องคิดเงิน, เครื่องพิมพ์, สลิป, บาร์โคด, Router, Wi-Fi, UPS</li>
+      <li><strong>อุปกรณ์อื่น ๆ / ทั่วไป:</strong> รายการที่ไม่เข้าข่ายหมวดเฉพาะ จะถูกจัดเข้าหมวดทั่วไป/อื่น ๆ และปรับหมวดย้อนหลังได้ที่หน้า <strong>ทะเบียนอุปกรณ์</strong></li>
+    </ul>
+  </div>
+</div>
 <!-- USER_MACHINE_REGISTRY_UI_END -->
 <div class="mb-3">
             <label class="form-label fw-semibold">รายละเอียดเพิ่มเติม</label>
@@ -1788,11 +2020,23 @@ if ($isExecutiveView):
     $execPendingCount = (int) ($statusCounts['pending'] ?? 0);
     $execDoneCount = (int) (($statusCounts['completed'] ?? 0) + ($statusCounts['closed'] ?? 0));
     $execTotalCost = 0.0;
+    $execApprovedCost = 0.0;
+    $execRevisionCost = 0.0;
     $execBranchSummary = [];
 
     foreach ($execWoRowLoopList = $workOrders as $execWoRow) {
-        $rowCost = (isset($execWoRow['total_cost']) && is_numeric($execWoRow['total_cost'])) ? (float) $execWoRow['total_cost'] : 0.0;
-        $execTotalCost += $rowCost;
+        $rowCost = 0.0;
+        foreach (['total_cost', 'actual_cost', 'repair_cost', 'estimated_cost', 'cost'] as $__cCol) {
+            if (isset($execWoRow[$__cCol]) && is_numeric($execWoRow[$__cCol])) {
+                $rowCost = round((float) $execWoRow[$__cCol], 2);
+                break;
+            }
+        }
+        $__rowId = trim((string) ($execWoRow['id'] ?? ''));
+        $__appSt = strtolower(trim((string) ($costApprovalMetaByWoId[$__rowId]['status'] ?? '')));
+        $stNorm = strtolower(trim((string) ($execWoRow['status'] ?? 'submitted')));
+        $isCancelled = in_array($stNorm, ['cancelled', 'canceled', 'void', 'rejected'], true);
+        $isRevision = ($__appSt === 'revision_requested' || $__appSt === 'rejected');
 
         $bId = trim((string) ($execWoRow['branch_id'] ?? ''));
         $bKey = $bId !== '' ? $bId : '_unassigned_';
@@ -1806,11 +2050,24 @@ if ($isExecutiveView):
                 'count'     => 0,
                 'active'    => 0,
                 'cost'      => 0.0,
+                'approved_cost' => 0.0,
+                'revision_cost' => 0.0,
             ];
         }
         $execBranchSummary[$bKey]['count']++;
-        $execBranchSummary[$bKey]['cost'] += $rowCost;
-        $stNorm = strtolower(trim((string) ($execWoRow['status'] ?? 'submitted')));
+
+        if (!$isCancelled && !$isRevision) {
+            $execTotalCost += $rowCost;
+            $execBranchSummary[$bKey]['cost'] += $rowCost;
+            if ($__appSt === 'approved') {
+                $execApprovedCost += $rowCost;
+                $execBranchSummary[$bKey]['approved_cost'] += $rowCost;
+            }
+        } elseif ($isRevision) {
+            $execRevisionCost += $rowCost;
+            $execBranchSummary[$bKey]['revision_cost'] += $rowCost;
+        }
+
         if (in_array($stNorm, $activeStatuses, true)) {
             $execBranchSummary[$bKey]['active']++;
         }
@@ -1997,9 +2254,11 @@ $pctDone = (int) round((($statusCounts['completed'] + $statusCounts['closed']) /
       <a href="?view_mode=done" class="badge rounded-pill text-decoration-none wo-track-chip <?= $viewMode === 'done' ? 'bg-success' : 'bg-success-subtle text-dark border' ?>">เสร็จ/ปิดงาน (<?= (int) ($statusCounts['completed'] + $statusCounts['closed']) ?>)</a>
                 <a href="?status=cancelled" class="badge rounded-pill text-decoration-none wo-track-chip <?= $filterStatus === 'cancelled' ? 'bg-danger text-white' : 'bg-danger-subtle text-dark border' ?>">ยกเลิก (<?= (int) ($statusCounts['cancelled'] ?? 0) ?>)</a>
       <a href="?view_mode=all" class="badge rounded-pill text-decoration-none wo-track-chip <?= $viewMode === 'all' && $filterStatus === '' ? 'bg-dark' : 'bg-white text-dark border' ?>">ทั้งหมด (<?= count($workOrders) ?>)</a>
+      <?php $__pendingCostApprovalCnt = 0; foreach (($workOrders ?? []) as $__woCntItem) { $__woKeyId = trim((string) ($__woCntItem['id'] ?? '')); if ($__woKeyId !== '' && strtolower(trim((string) ($costApprovalMetaByWoId[$__woKeyId]['status'] ?? ''))) === 'pending') { $__pendingCostApprovalCnt++; } } ?>
+      <a href="?cost_approval=pending" class="badge rounded-pill text-decoration-none wo-track-chip <?= ($filterCostApproval ?? '') === 'pending' ? 'bg-info text-dark border border-dark' : 'bg-info-subtle text-dark border' ?>">รออนุมัติค่าใช้จ่าย (<?= (int) $__pendingCostApprovalCnt ?>)</a>
     </div>
     <div class="small text-muted">
-      โหมดปัจจุบัน: <strong><?= $filterStatus !== '' ? h($statusOptions[$filterStatus] ?? $filterStatus) : ($viewMode === 'pending' ? 'รอซ่อม/ค้างงาน' : ($viewMode === 'done' ? 'เสร็จ/ปิดงาน/ยกเลิก' : 'ทั้งหมด')) ?></strong>
+      โหมดปัจจุบัน: <strong><?= ($filterCostApproval ?? '') === 'pending' ? 'รออนุมัติค่าใช้จ่าย' : ($filterStatus !== '' ? h($statusOptions[$filterStatus] ?? $filterStatus) : ($viewMode === 'pending' ? 'รอซ่อม/ค้างงาน' : ($viewMode === 'done' ? 'เสร็จ/ปิดงาน/ยกเลิก' : 'ทั้งหมด'))) ?></strong>
     </div>
   </div>
 <?php endif; ?>
@@ -2065,7 +2324,7 @@ $pctDone = (int) round((($statusCounts['completed'] + $statusCounts['closed']) /
 
               <?php
 $__mWoSt = strtolower(trim((string) ($wo['status'] ?? '')));
-$__mWoAssignee = trim((string) ($wo['assigned_user_id'] ?? $wo['assigned_to'] ?? ''));
+    $__mWoAssignee = trim((string) ($wo['assigned_user_id'] ?? $wo['assigned_to'] ?? $wo['assignee_name'] ?? ''));
 $__mWoBranch = trim((string) ($wo['branch_id'] ?? ''));
 $__mCanClaimWo = !$isExecReadOnly && (bool) $canUpdateWorkOrder
     && ($hasAllBranches || ($__mWoBranch !== '' && in_array($__mWoBranch, (array) $allowedBranchIds, true)))
@@ -2098,6 +2357,33 @@ $__mCanClaimWo = !$isExecReadOnly && (bool) $canUpdateWorkOrder
                             <div class="col-7">
                                 <input type="text" name="repair_note" form="statusForm_<?= h($wid) ?>" class="form-control form-control-sm" placeholder="รายละเอียด/อะไหล่">
                             </div>
+                        <?php $__curApprovalMeta = $costApprovalMetaByWoId[$wid] ?? null; $__curApprovalStatus = strtolower(trim((string) ($__curApprovalMeta['status'] ?? ''))); $__curApprovalNote = trim((string) ($__curApprovalMeta['note'] ?? '')); $__rowCostVal = (float) ($wo['total_cost'] ?? $wo['repair_cost'] ?? $wo['actual_cost'] ?? $wo['cost'] ?? 0); $__canDecideCostRow = (bool) array_intersect(array_map('strtolower', (array) ($woRoleCodes ?? [])), ['system_admin', 'central_maint_mgr', 'regional_manager', 'branch_manager', 'executive', 'executive_auditor', 'exec', 'director', 'ceo', 'gm', 'general_manager', 'vp']) || (function_exists('has_permission') && (bool) has_permission('work_orders.approve_cost')); ?>
+                        <div class="d-flex flex-wrap align-items-center justify-content-between gap-1 mt-1">
+                          <div class="d-flex flex-wrap align-items-center gap-1">
+                            <button type="submit" form="statusForm_<?= h($wid) ?>" name="cost_request_mode" value="request_approval" class="btn btn-sm btn-outline-warning text-dark">ส่งขออนุมัติค่าใช้จ่าย</button>
+                            <?php if ($__curApprovalStatus === 'pending'): ?>
+                              <span class="badge bg-info text-dark">รออนุมัติค่าใช้จ่าย</span>
+                            <?php elseif ($__curApprovalStatus === 'approved'): ?>
+                              <span class="badge bg-success">อนุมัติค่าใช้จ่ายแล้ว</span>
+                            <?php elseif ($__curApprovalStatus === 'revision_requested'): ?>
+                              <span class="badge bg-danger">ขอทบทวนค่าใช้จ่าย</span>
+                            <?php endif; ?>
+                          </div>
+                          <?php if ($__curApprovalNote !== ''): ?>
+                            <span class="small text-muted">หมายเหตุ: <?= h($__curApprovalNote) ?></span>
+                          <?php endif; ?>
+                        </div>
+                        <?php if ($__curApprovalStatus === 'pending' && $__canDecideCostRow && $__rowCostVal > 0): ?>
+                          <form method="post" action="/work_orders.php<?= $returnFilterQuery ? '?' . h(http_build_query($returnFilterQuery)) : '' ?>" class="d-flex flex-wrap gap-1 mt-1">
+                            <input type="hidden" name="csrf_token" value="<?= h(csrf_token()) ?>">
+                            <input type="hidden" name="action" value="decide_cost_approval">
+                            <input type="hidden" name="wo_id" value="<?= h($wid) ?>">
+                            <input type="text" name="approval_note" class="form-control form-control-sm" style="max-width: 180px;" placeholder="เหตุผล/หมายเหตุพิจารณา">
+                            <input type="hidden" name="decision" value="" class="js-cost-decision-input">
+                            <button type="submit" name="decision" value="approve" class="btn btn-sm btn-success" onclick="var f=this.closest('form');var i=f&&f.querySelector('.js-cost-decision-input');if(i){i.value='approve';}">อนุมัติ</button>
+                            <button type="submit" name="decision" value="revise" class="btn btn-sm btn-outline-danger" onclick="var f=this.closest('form');var i=f&&f.querySelector('.js-cost-decision-input');if(i){i.value='revise';}">ขอทบทวน</button>
+                          </form>
+                        <?php endif; ?>
                         </div>
 
               <button
@@ -2189,7 +2475,7 @@ $__mCanClaimWo = !$isExecReadOnly && (bool) $canUpdateWorkOrder
                   <td>
 <?php
 $__woSt = strtolower(trim((string) ($wo['status'] ?? '')));
-$__woAssignee = trim((string) ($wo['assigned_user_id'] ?? $wo['assigned_to'] ?? ''));
+    $__woAssignee = trim((string) ($wo['assigned_user_id'] ?? $wo['assigned_to'] ?? $wo['assignee_name'] ?? ''));
 $__woBranch = trim((string) ($wo['branch_id'] ?? ''));
 $__canClaimWo = !$isExecReadOnly && (bool) $canUpdateWorkOrder
     && ($hasAllBranches || ($__woBranch !== '' && in_array($__woBranch, (array) $allowedBranchIds, true)))
@@ -2204,6 +2490,7 @@ $__canClaimWo = !$isExecReadOnly && (bool) $canUpdateWorkOrder
         <button type="submit" class="btn btn-sm btn-success">รับงาน</button>
     </form>
 <?php endif; ?>
+<?php $__curApprovalMeta = $costApprovalMetaByWoId[$wid] ?? null; $__curApprovalStatus = strtolower(trim((string) ($__curApprovalMeta['status'] ?? ''))); $__curApprovalNote = trim((string) ($__curApprovalMeta['note'] ?? '')); $__rowCostVal = (float) ($wo['total_cost'] ?? $wo['repair_cost'] ?? $wo['actual_cost'] ?? $wo['cost'] ?? 0); $__canDecideCostRow = (bool) array_intersect(array_map('strtolower', (array) ($woRoleCodes ?? [])), ['system_admin', 'central_maint_mgr', 'regional_manager', 'branch_manager', 'executive', 'executive_auditor', 'exec', 'director', 'ceo', 'gm', 'general_manager', 'vp']) || (function_exists('has_permission') && (bool) has_permission('work_orders.approve_cost')); ?>
 <?php if (!$isExecReadOnly && can_edit_work_order_row($wo, $canUpdateWorkOrder, $hasAllBranches, $allowedBranchIds, (string) (trim((string) ($currentUserId ?? $userId ?? $user['id'] ?? ''))))): ?>
                     <form method="post" action="/work_orders.php<?= $returnFilterQuery ? '?' . h(http_build_query($returnFilterQuery)) : '' ?>" id="statusForm_<?= h($wid) ?>" class="d-flex gap-1 status-update-form">
                       <input type="hidden" name="csrf_token" value="<?= h(csrf_token()) ?>">
@@ -2223,10 +2510,51 @@ $__canClaimWo = !$isExecReadOnly && (bool) $canUpdateWorkOrder
                             <div class="col-7">
                                 <input type="text" name="repair_note" form="statusForm_<?= h($wid) ?>" class="form-control form-control-sm" placeholder="รายละเอียด/อะไหล่">
                             </div>
+                        <?php $__curApprovalMeta = $costApprovalMetaByWoId[$wid] ?? null; $__curApprovalStatus = strtolower(trim((string) ($__curApprovalMeta['status'] ?? ''))); $__curApprovalNote = trim((string) ($__curApprovalMeta['note'] ?? '')); $__rowCostVal = (float) ($wo['total_cost'] ?? $wo['repair_cost'] ?? $wo['actual_cost'] ?? $wo['cost'] ?? 0); $__canDecideCostRow = (bool) array_intersect(array_map('strtolower', (array) ($woRoleCodes ?? [])), ['system_admin', 'central_maint_mgr', 'regional_manager', 'branch_manager', 'executive', 'executive_auditor', 'exec', 'director', 'ceo', 'gm', 'general_manager', 'vp']) || (function_exists('has_permission') && (bool) has_permission('work_orders.approve_cost')); ?>
+                        <div class="d-flex flex-wrap align-items-center justify-content-between gap-1 mt-1">
+                          <div class="d-flex flex-wrap align-items-center gap-1">
+                            <button type="submit" form="statusForm_<?= h($wid) ?>" name="cost_request_mode" value="request_approval" class="btn btn-sm btn-outline-warning text-dark">ส่งขออนุมัติค่าใช้จ่าย</button>
+                            <?php if ($__curApprovalStatus === 'pending'): ?>
+                              <span class="badge bg-info text-dark">รออนุมัติค่าใช้จ่าย</span>
+                            <?php elseif ($__curApprovalStatus === 'approved'): ?>
+                              <span class="badge bg-success">อนุมัติค่าใช้จ่ายแล้ว</span>
+                            <?php elseif ($__curApprovalStatus === 'revision_requested'): ?>
+                              <span class="badge bg-danger">ขอทบทวนค่าใช้จ่าย</span>
+                            <?php endif; ?>
+                          </div>
+                          <?php if ($__curApprovalNote !== ''): ?>
+                            <span class="small text-muted">หมายเหตุ: <?= h($__curApprovalNote) ?></span>
+                          <?php endif; ?>
+                        </div>
                         </div>
 <?php else: ?>
 <div class="small text-muted">อ่านอย่างเดียว (เฉพาะสิทธิ์ดำเนินงาน/สาขาที่รับผิดชอบ)</div>
+<?php if ($__curApprovalStatus !== ''): ?>
+  <div class="d-flex flex-wrap align-items-center gap-1 mt-1">
+    <?php if ($__curApprovalStatus === 'pending'): ?>
+      <span class="badge bg-info text-dark">รออนุมัติค่าใช้จ่าย (<?= number_format($__rowCostVal, 2) ?> บาท)</span>
+    <?php elseif ($__curApprovalStatus === 'approved'): ?>
+      <span class="badge bg-success">อนุมัติค่าใช้จ่ายแล้ว (<?= number_format($__rowCostVal, 2) ?> บาท)</span>
+    <?php elseif ($__curApprovalStatus === 'revision_requested'): ?>
+      <span class="badge bg-danger">ขอทบทวนค่าใช้จ่าย (<?= number_format($__rowCostVal, 2) ?> บาท)</span>
+    <?php endif; ?>
+    <?php if ($__curApprovalNote !== ''): ?>
+      <span class="small text-muted">หมายเหตุ: <?= h($__curApprovalNote) ?></span>
+    <?php endif; ?>
+  </div>
 <?php endif; ?>
+<?php endif; ?>
+                        <?php if ($__curApprovalStatus === 'pending' && $__canDecideCostRow && $__rowCostVal > 0): ?>
+                          <form method="post" action="/work_orders.php<?= $returnFilterQuery ? '?' . h(http_build_query($returnFilterQuery)) : '' ?>" class="d-flex flex-wrap gap-1 mt-1">
+                            <input type="hidden" name="csrf_token" value="<?= h(csrf_token()) ?>">
+                            <input type="hidden" name="action" value="decide_cost_approval">
+                            <input type="hidden" name="wo_id" value="<?= h($wid) ?>">
+                            <input type="text" name="approval_note" class="form-control form-control-sm" style="max-width: 180px;" placeholder="เหตุผล/หมายเหตุพิจารณา">
+                            <input type="hidden" name="decision" value="" class="js-cost-decision-input">
+                            <button type="submit" name="decision" value="approve" class="btn btn-sm btn-success" onclick="var f=this.closest('form');var i=f&&f.querySelector('.js-cost-decision-input');if(i){i.value='approve';}">อนุมัติ</button>
+                            <button type="submit" name="decision" value="revise" class="btn btn-sm btn-outline-danger" onclick="var f=this.closest('form');var i=f&&f.querySelector('.js-cost-decision-input');if(i){i.value='revise';}">ขอทบทวน</button>
+                          </form>
+                        <?php endif; ?>
                   </td>
                   <td>
                     <button
@@ -2484,15 +2812,77 @@ if (isset($pdo) && $pdo instanceof PDO) {
     const assetSelect = document.getElementById('assetSelect');
     const vehicleSelect = document.getElementById('vehicleSelect');
 
-    function filterOptionsByBranch(selectEl, selectedBranch) {
+    function matchesSelectedDomain(opt, selectedDomain) {
+      if (!selectedDomain) return true;
+      const dom = String(selectedDomain).toLowerCase().trim();
+      const optDom = String(opt.dataset.domain || '').toLowerCase().trim();
+      const catCode = String(opt.dataset.categoryCode || '').toLowerCase().trim();
+
+      if (dom === 'fleet' || dom === 'vehicle') {
+        return optDom === 'fleet' || optDom === 'vehicle' || catCode === 'vehicle' || catCode.includes('vehicle');
+      }
+      if (dom === 'general' || dom === 'other') {
+        return optDom === 'general' || optDom === 'other' || ['other_asset', 'other', 'general'].includes(catCode);
+      }
+      if (dom === 'it') {
+        return optDom === 'it' || ['pos_terminal', 'receipt_printer', 'barcode_scanner', 'network_device', 'ups', 'it'].includes(catCode);
+      }
+      return optDom === dom || catCode === dom;
+    }
+
+    function matchesSelectedDomain(opt, selectedDomain) {
+      const dom = String(selectedDomain || '').toLowerCase().trim();
+      if (!dom || dom === 'all') return true;
+      const optDom = String(opt.dataset.domain || '').toLowerCase().trim();
+      const catCode = String(opt.dataset.categoryCode || '').toLowerCase().trim();
+      if (!optDom && !catCode) return true;
+      if (dom === 'it') {
+        return optDom === 'it' || ['pos_terminal', 'receipt_printer', 'barcode_scanner', 'network_device', 'ups', 'it', 'pos'].includes(catCode);
+      }
+      if (dom === 'facility') {
+        return optDom === 'facility' || ['facility', 'aircon', 'ac', 'electrical', 'plumbing', 'building'].includes(catCode);
+      }
+      if (dom === 'machinery') {
+        return optDom === 'machinery' || ['machinery', 'machine', 'equipment'].includes(catCode);
+      }
+      if (dom === 'general') {
+        return optDom === 'general' || catCode === 'general';
+      }
+      return optDom === dom || catCode === dom;
+    }
+
+    function matchesSelectedDomain(opt, selectedDomain) {
+      const dom = String(selectedDomain || '').toLowerCase().trim();
+      if (!dom || dom === 'all') return true;
+      const optDom = String(opt.dataset.domain || '').toLowerCase().trim();
+      const catCode = String(opt.dataset.categoryCode || '').toLowerCase().trim();
+      if (dom === 'it') {
+        return optDom === 'it' || ['it-01', 'it', 'pos_terminal', 'receipt_printer', 'barcode_scanner', 'network_device', 'ups'].includes(catCode);
+      }
+      if (dom === 'facility') {
+        return optDom === 'facility' || ['fac-01', 'facility', 'aircon', 'ac', 'electrical', 'plumbing', 'building'].includes(catCode);
+      }
+      if (dom === 'machinery') {
+        return optDom === 'machinery' || ['mch-01', 'machinery', 'machine', 'equipment'].includes(catCode);
+      }
+      if (dom === 'general') {
+        return optDom === 'general' || ['gen-01', 'other_asset', 'vehicle', 'general'].includes(catCode);
+      }
+      return optDom === dom || catCode === dom;
+    }
+
+    function filterOptionsByBranchAndDomain(selectEl, selectedBranch, selectedDomain, enforceDomain) {
       if (!selectEl) return;
       Array.from(selectEl.options).forEach(function (opt) {
+        opt.disabled = false;
         if (!opt.value) {
           opt.hidden = false;
           return;
         }
         const optBranch = opt.dataset.branch || '';
-        const match = !selectedBranch || !optBranch || optBranch === selectedBranch;
+        const branchMatch = !selectedBranch || !optBranch || optBranch === selectedBranch;
+        const domainMatch = !enforceDomain || matchesSelectedDomain(opt, selectedDomain);
+        const match = branchMatch && domainMatch;
         opt.hidden = !match;
         if (!match && opt.selected) {
           selectEl.value = '';
@@ -2501,12 +2891,13 @@ if (isset($pdo) && $pdo instanceof PDO) {
     }
 
     function syncTargetPicker() {
-      const isFleet = domainSel && domainSel.value === 'fleet';
+      const currentDomain = domainSel ? String(domainSel.value || '').toLowerCase().trim() : '';
+      const isFleet = currentDomain === 'fleet';
       assetGrp?.classList.toggle('d-none', isFleet);
       vehicleGrp?.classList.toggle('d-none', !isFleet);
       const currentBranch = branchSel ? branchSel.value : '';
-      filterOptionsByBranch(assetSelect, currentBranch);
-      filterOptionsByBranch(vehicleSelect, currentBranch);
+      filterOptionsByBranchAndDomain(assetSelect, currentBranch, currentDomain, true);
+      filterOptionsByBranchAndDomain(vehicleSelect, currentBranch, currentDomain, false);
     }
 
     domainSel?.addEventListener('change', syncTargetPicker);
@@ -2783,6 +3174,23 @@ document.addEventListener('click', function (e) {
         const end = new Date(now.getTime() + 60 * 60 * 1000);
         endInput.value = fmt(end);
     }
+});
+</script>
+
+<script>
+document.addEventListener('DOMContentLoaded', function () {
+  const params = new URLSearchParams(window.location.search);
+  const focusWoId = (params.get('wo_id') || '').trim();
+  if (!focusWoId || typeof openWorkOrderModal !== 'function') return;
+
+  const triggerBtn = Array.from(document.querySelectorAll('[onclick*="openWorkOrderModal"]')).find(function (el) {
+    const raw = el.getAttribute('onclick') || '';
+    return raw.includes(focusWoId);
+  });
+
+  if (triggerBtn) {
+    triggerBtn.click();
+  }
 });
 </script>
 </body>

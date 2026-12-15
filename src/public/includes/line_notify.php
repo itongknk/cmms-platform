@@ -166,6 +166,11 @@ function notify_work_order_to_line_groups(
         ];
     }
 
+    foreach ($results as $uid => $res) {
+        if (is_array($res) && empty($res['ok']) && empty($res['skipped'])) {
+            error_log('[COST_APPROVAL_REQ_PUSH_FAIL] ' . json_encode(['uid' => $uid, 'res' => $res], JSON_UNESCAPED_UNICODE));
+        }
+    }
     return $results;
 }
 
@@ -382,6 +387,11 @@ function notify_assignee_users_by_domain_branch(
         $results['_error'] = ['ok' => false, 'error' => $e->getMessage()];
     }
 
+    foreach ($results as $uid => $res) {
+        if (is_array($res) && empty($res['ok']) && empty($res['skipped'])) {
+            error_log('[COST_APPROVAL_REQ_PUSH_FAIL] ' . json_encode(['uid' => $uid, 'res' => $res], JSON_UNESCAPED_UNICODE));
+        }
+    }
     return $results;
 }
 
@@ -475,4 +485,346 @@ function send_line_notify_to_user(string $orgId, string $targetUserId, string $t
     return line_push_message($orgId, (string) $row['line_user_id'], [
         ['type' => 'text', 'text' => $textMessage],
     ]);
+}
+function build_requester_wo_status_flex(array $woData): array
+{
+    $woNo       = trim((string) ($woData['wo_number'] ?? '-'));
+    $title      = trim((string) ($woData['title'] ?? '-'));
+    $statusText = trim((string) ($woData['status_label'] ?? ($woData['status'] ?? '-')));
+    $actorName  = trim((string) ($woData['actor_name'] ?? ''));
+    $note       = trim((string) ($woData['note'] ?? ''));
+    $url        = trim((string) ($woData['detail_url'] ?? ''));
+
+    $bodyContents = [
+        [
+            'type'   => 'text',
+            'text'   => $woNo !== '' ? $woNo : '-',
+            'weight' => 'bold',
+            'size'   => 'sm',
+            'color'  => '#0d6efd',
+        ],
+        [
+            'type'   => 'text',
+            'text'   => $title !== '' ? $title : '-',
+            'weight' => 'bold',
+            'size'   => 'md',
+            'wrap'   => true,
+            'margin' => 'xs',
+        ],
+        [
+            'type'   => 'text',
+            'text'   => 'สถานะ: ' . ($statusText !== '' ? $statusText : '-'),
+            'size'   => 'sm',
+            'color'  => '#198754',
+            'weight' => 'bold',
+            'wrap'   => true,
+            'margin' => 'md',
+        ],
+    ];
+
+    if ($actorName !== '') {
+        $bodyContents[] = [
+            'type'   => 'text',
+            'text'   => 'ผู้ดำเนินการ: ' . $actorName,
+            'size'   => 'xs',
+            'color'  => '#6c757d',
+            'wrap'   => true,
+            'margin' => 'sm',
+        ];
+    }
+
+    if ($note !== '') {
+        $bodyContents[] = [
+            'type'   => 'text',
+            'text'   => 'หมายเหตุ: ' . $note,
+            'size'   => 'xs',
+            'color'  => '#495057',
+            'wrap'   => true,
+            'margin' => 'xs',
+        ];
+    }
+
+    $bubble = [
+        'type' => 'bubble',
+        'body' => [
+            'type'     => 'box',
+            'layout'   => 'vertical',
+            'contents' => $bodyContents,
+        ],
+    ];
+
+    if ($url !== '' && preg_match('#^https?://#i', $url)) {
+        $bubble['footer'] = [
+            'type'     => 'box',
+            'layout'   => 'vertical',
+            'contents' => [
+                [
+                    'type'   => 'button',
+                    'style'  => 'primary',
+                    'height' => 'sm',
+                    'action' => [
+                        'type'  => 'uri',
+                        'label' => 'เปิดดูใบงาน',
+                        'uri'   => $url,
+                    ],
+                ],
+            ],
+        ];
+    }
+
+    return $bubble;
+}
+
+function notify_user_by_id_line_flex(
+    string $orgId,
+    ?string $userId,
+    array $flexContents,
+    string $altText,
+    string $fallbackText = ''
+): array {
+    $uid = trim((string) $userId);
+    if ($uid === '') {
+        return ['ok' => false, 'skipped' => true, 'http' => 0, 'error' => 'Empty user ID'];
+    }
+
+    if (function_exists('cmms_fetch_user_line_notify_row') && function_exists('cmms_user_can_receive_line_notify')) {
+        $uRow = cmms_fetch_user_line_notify_row($orgId, $uid, null);
+        if ($uRow === null) {
+            return ['ok' => false, 'skipped' => true, 'http' => 0, 'error' => 'User not found'];
+        }
+        if (!cmms_user_can_receive_line_notify($uRow)) {
+            return ['ok' => false, 'skipped' => true, 'http' => 0, 'error' => 'User line notification disabled or inactive'];
+        }
+        $lineUserId = trim((string) ($uRow['line_user_id'] ?? ''));
+        if ($lineUserId === '') {
+            return ['ok' => false, 'skipped' => true, 'http' => 0, 'error' => 'No LINE user ID'];
+        }
+
+        $safeAlt = mb_substr(trim($altText) !== '' ? trim($altText) : 'อัปเดตสถานะใบแจ้งซ่อม', 0, 400);
+        $res = line_push_message($orgId, $lineUserId, [
+            [
+                'type'     => 'flex',
+                'altText'  => $safeAlt,
+                'contents' => $flexContents,
+            ],
+        ]);
+
+        if ((empty($res['ok']) && empty($res['skipped'])) && $fallbackText !== '') {
+            return line_push_message($orgId, $lineUserId, [
+                ['type' => 'text', 'text' => $fallbackText],
+            ]);
+        }
+        return $res;
+    }
+
+    return notify_user_by_id_line($orgId, $uid, $fallbackText !== '' ? $fallbackText : $altText);
+}
+
+// Helper functions for cost approval request & decision notification in line_notify.php
+
+function cmms_find_cost_approver_user_ids(string $orgId, ?string $branchId = null, bool $hasBranchScopeFilter = false): array {
+    $orgId = trim($orgId);
+    if ($orgId === '') { return []; }
+
+    $execRoles = [
+        'executive', 'executive_auditor', 'exec', 'director', 'ceo', 'gm',
+        'general_manager', 'vp', 'central_maint_mgr', 'regional_manager',
+        'branch_manager', 'department_head', 'system_admin'
+    ];
+    $placeholders = implode(',', array_fill(0, count($execRoles), '?'));
+
+    $sql = "
+        SELECT DISTINCT u.id
+        FROM users u
+        LEFT JOIN user_roles ur ON ur.user_id = u.id
+        LEFT JOIN roles r ON r.id = ur.role_id
+        LEFT JOIN role_permissions rp ON rp.role_id = r.id
+        LEFT JOIN permissions p ON p.id = rp.permission_id
+        WHERE u.organization_id = ?
+          AND u.deleted_at IS NULL
+          AND COALESCE(u.status, 'active') = 'active'
+          AND (
+              LOWER(COALESCE(p.code, '')) = 'work_orders.approve'
+              OR LOWER(COALESCE(r.code, '')) IN ({$placeholders})
+          )
+    ";
+    $params = array_merge([$orgId], $execRoles);
+
+    if ($hasBranchScopeFilter && $branchId !== null && trim($branchId) !== '') {
+        $sql .= "
+          AND (
+              EXISTS (
+                  SELECT 1 FROM user_branch_scopes ubs
+                  WHERE ubs.user_id = u.id
+                    AND (
+                        LOWER(COALESCE(ubs.scope_type, '')) IN ('all', 'all_branches', 'organization')
+                        OR ubs.branch_id = ?
+                    )
+              )
+              OR u.branch_id = ?
+          )
+        ";
+        $params[] = trim($branchId);
+        $params[] = trim($branchId);
+    }
+
+    $stmt = db()->prepare($sql);
+    $stmt->execute($params);
+    $rows = $stmt->fetchAll(PDO::FETCH_COLUMN);
+
+    $ids = [];
+    foreach ((array) $rows as $id) {
+        $s = trim((string) $id);
+        if ($s !== '') { $ids[$s] = $s; }
+    }
+    return array_values($ids);
+}
+
+function notify_cost_approval_decided(string $orgId, array $woData, string $decision, string $decisionNote, string $detailUrl, string $deciderName = ''): array {
+    $isApproved = strtolower(trim($decision)) === 'approve';
+    $statusLabel = $isApproved ? 'อนุมัติค่าใช้จ่ายแล้ว' : 'ขอทบทวนค่าใช้จ่าย';
+    $badgeColor = $isApproved ? '#15803D' : '#B91C1C';
+
+    $targetIds = [];
+    foreach (['requester_user_id', 'assigned_user_id', 'created_by'] as $col) {
+        $val = trim((string) ($woData[$col] ?? ''));
+        if ($val !== '' && !in_array($val, $targetIds, true)) {
+            $targetIds[] = $val;
+        }
+    }
+
+    $woNum = (string) ($woData['wo_number'] ?? '');
+    $title = (string) ($woData['title'] ?? '');
+    $costFormatted = number_format((float) ($woData['total_cost'] ?? 0), 2);
+    $altText = "{$statusLabel}: {$woNum} ({$costFormatted} บาท)";
+    $fallbackText = "{$statusLabel} — ใบงาน {$woNum}\nหัวข้อ: {$title}\nยอดพิจารณา: {$costFormatted} บาท"
+        . ($deciderName !== '' ? "\nผู้พิจารณา: {$deciderName}" : '')
+        . ($decisionNote !== '' ? "\nหมายเหตุ: {$decisionNote}" : '')
+        . ($detailUrl !== '' ? "\nตรวจสอบใบงาน: {$detailUrl}" : '');
+
+    $bodyContents = [
+        ['type' => 'text', 'text' => $statusLabel, 'weight' => 'bold', 'size' => 'md', 'color' => $badgeColor],
+        ['type' => 'text', 'text' => "{$woNum} · {$title}", 'weight' => 'bold', 'size' => 'sm', 'wrap' => true, 'margin' => 'sm'],
+        ['type' => 'text', 'text' => "ยอดค่าใช้จ่าย: {$costFormatted} บาท", 'size' => 'sm', 'weight' => 'bold', 'color' => '#1D4ED8', 'margin' => 'sm'],
+        ['type' => 'text', 'text' => 'ผู้พิจารณา: ' . ($deciderName !== '' ? $deciderName : '-'), 'size' => 'xs', 'color' => '#6B7280', 'margin' => 'xs'],
+    ];
+    if ($decisionNote !== '') {
+        $bodyContents[] = [
+            'type' => 'text',
+            'text' => 'หมายเหตุ: ' . $decisionNote,
+            'size' => 'xs',
+            'color' => '#374151',
+            'wrap' => true,
+            'margin' => 'xs',
+        ];
+    }
+
+    $flexContents = [
+        'type' => 'bubble',
+        'body' => [
+            'type' => 'box',
+            'layout' => 'vertical',
+            'contents' => $bodyContents,
+        ],
+        'footer' => [
+            'type' => 'box',
+            'layout' => 'vertical',
+            'contents' => [
+                [
+                    'type' => 'button',
+                    'style' => $isApproved ? 'primary' : 'secondary',
+                    'height' => 'sm',
+                    'action' => [
+                        'type' => 'uri',
+                        'label' => 'เปิดดูใบแจ้งซ่อม',
+                        'uri' => $detailUrl,
+                    ],
+                ],
+            ],
+        ],
+    ];
+
+    $results = [];
+    foreach ($targetIds as $uid) {
+        if (function_exists('notify_user_by_id_line_flex')) {
+            try {
+                $results[$uid] = notify_user_by_id_line_flex($orgId, $uid, $flexContents, $altText, $fallbackText);
+            } catch (Throwable $e) {
+                $results[$uid] = ['ok' => false, 'error' => $e->getMessage()];
+            }
+        }
+    }
+    foreach ($results as $uid => $res) {
+        if (is_array($res) && empty($res['ok']) && empty($res['skipped'])) {
+            error_log('[COST_APPROVAL_DECIDED_PUSH_FAIL] ' . json_encode(['uid' => $uid, 'res' => $res], JSON_UNESCAPED_UNICODE));
+        }
+    }
+    foreach ($results as $uid => $res) {
+        if (is_array($res) && empty($res['ok']) && empty($res['skipped'])) {
+            error_log('[COST_APPROVAL_REQ_PUSH_FAIL] ' . json_encode(['uid' => $uid, 'res' => $res], JSON_UNESCAPED_UNICODE));
+        }
+    }
+    return $results;
+}
+function notify_cost_approval_requested(string $orgId, array $woData, string $detailUrl, string $requesterName = ''): array {
+    $branchId = isset($woData['branch_id']) ? trim((string) $woData['branch_id']) : null;
+    $approverIds = cmms_find_cost_approver_user_ids($orgId, $branchId, $branchId !== null && $branchId !== '');
+    if (empty($approverIds) && $branchId !== null && $branchId !== '') {
+        $approverIds = cmms_find_cost_approver_user_ids($orgId, null, false);
+    }
+
+    $woNum = (string) ($woData['wo_number'] ?? '');
+    $title = (string) ($woData['title'] ?? '');
+    $costFormatted = number_format((float) ($woData['total_cost'] ?? 0), 2);
+    $altText = "ขออนุมัติค่าใช้จ่าย {$woNum} ({$costFormatted} บาท)";
+    $fallbackText = "ขออนุมัติค่าใช้จ่ายใบงาน {$woNum}\nหัวข้อ: {$title}\nยอดเสนอ: {$costFormatted} บาท"
+        . ($requesterName !== '' ? "\nผู้เสนอ: {$requesterName}" : '')
+        . ($detailUrl !== '' ? "\nตรวจสอบ/อนุมัติ: {$detailUrl}" : '');
+
+    $flexContents = [
+        'type' => 'bubble',
+        'body' => [
+            'type' => 'box',
+            'layout' => 'vertical',
+            'contents' => [
+                ['type' => 'text', 'text' => 'ขออนุมัติค่าใช้จ่ายใบแจ้งซ่อม', 'weight' => 'bold', 'size' => 'md', 'color' => '#B45309'],
+                ['type' => 'text', 'text' => "{$woNum} · {$title}", 'weight' => 'bold', 'size' => 'sm', 'wrap' => true, 'margin' => 'sm'],
+                ['type' => 'text', 'text' => "ยอดค่าใช้จ่าย: {$costFormatted} บาท", 'size' => 'sm', 'weight' => 'bold', 'color' => '#1D4ED8', 'margin' => 'sm'],
+                ['type' => 'text', 'text' => 'ผู้เสนอ: ' . ($requesterName !== '' ? $requesterName : '-'), 'size' => 'xs', 'color' => '#6B7280', 'margin' => 'xs'],
+            ],
+        ],
+        'footer' => [
+            'type' => 'box',
+            'layout' => 'vertical',
+            'contents' => [
+                [
+                    'type' => 'button',
+                    'style' => 'primary',
+                    'height' => 'sm',
+                    'action' => [
+                        'type' => 'uri',
+                        'label' => 'เปิดพิจารณาในระบบ',
+                        'uri' => $detailUrl,
+                    ],
+                ],
+            ],
+        ],
+    ];
+
+    $results = [];
+    foreach ($approverIds as $uid) {
+        if (function_exists('notify_user_by_id_line_flex')) {
+            try {
+                $results[$uid] = notify_user_by_id_line_flex($orgId, $uid, $flexContents, $altText, $fallbackText);
+            } catch (Throwable $e) {
+                $results[$uid] = ['ok' => false, 'error' => $e->getMessage()];
+            }
+        }
+    }
+    foreach ($results as $uid => $res) {
+        if (is_array($res) && empty($res['ok']) && empty($res['skipped'])) {
+            error_log('[COST_APPROVAL_REQ_PUSH_FAIL] ' . json_encode(['uid' => $uid, 'res' => $res], JSON_UNESCAPED_UNICODE));
+        }
+    }
+    return $results;
 }
