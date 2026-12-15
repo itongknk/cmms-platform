@@ -304,7 +304,8 @@ if ($historyAssetId !== '' && $orgId !== '' && isset($pdo) && $pdo instanceof PD
         if ($canViewAssetHistory) {
             $selectedHistoryAsset = $foundAsset;
             $sqlHist = "
-                SELECT id, wo_number, service_domain, title, description, status, created_at
+                SELECT id, wo_number, service_domain, title, description, status, created_at,
+                       COALESCE(total_cost, actual_cost, repair_cost, estimated_cost, cost, 0) AS repair_cost_amount
                 FROM work_orders
                 WHERE deleted_at IS NULL
                   AND organization_id = :org_id
@@ -478,6 +479,7 @@ if ($historyAssetId !== '' && $orgId !== '' && isset($pdo) && $pdo instanceof PD
             <th>วันที่แจ้ง</th>
             <th>สายงาน</th>
             <th>หัวข้อ / อาการ</th>
+            <th class="text-end">ค่าซ่อม (บาท)</th>
             <th>สถานะ</th>
             <th>พิมพ์</th>
           </tr>
@@ -485,7 +487,7 @@ if ($historyAssetId !== '' && $orgId !== '' && isset($pdo) && $pdo instanceof PD
         <tbody>
           <?php if (empty($repairHistoryRows)): ?>
             <tr>
-              <td colspan="6" class="text-center text-muted py-3">ยังไม่มีประวัติใบแจ้งซ่อมสำหรับอุปกรณ์นี้</td>
+              <td colspan="7" class="text-center text-muted py-3">ยังไม่มีประวัติใบแจ้งซ่อมสำหรับอุปกรณ์นี้</td>
             </tr>
           <?php else: ?>
             <?php foreach ($repairHistoryRows as $hr): ?>
@@ -494,6 +496,7 @@ if ($historyAssetId !== '' && $orgId !== '' && isset($pdo) && $pdo instanceof PD
                 <td><?= h((string)($hr['created_at'] ?? '')) ?></td>
                 <td><?= h((string)($hr['service_domain'] ?? '')) ?></td>
                 <td><?= h((string)($hr['title'] ?? '')) ?></td>
+                <td class="text-end"><?= number_format((float)($hr['repair_cost_amount'] ?? 0), 2) ?></td>
                 <td><?= h((string)($hr['status'] ?? '')) ?></td>
                 <td>
                   <a href="print_work_order.php?wo=<?= urlencode((string)($hr['wo_number'] ?? '')) ?>" target="_blank" class="btn btn-sm btn-outline-secondary">พิมพ์</a>

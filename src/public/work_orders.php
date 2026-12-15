@@ -450,18 +450,31 @@ $pdo->beginTransaction();
             ]);
             $newSchedId = (string)$stIns->fetchColumn();
 
+            $woStatusPatchSql = '';
+            $woStatusParams = [];
+            if ($statusVal === 'in_progress') {
+                $woStatusPatchSql = ", status = CASE WHEN status::text IN ('submitted', 'approved', 'assigned', 'planned') THEN 'in_progress' ELSE status END";
+            } elseif ($statusVal === 'completed') {
+                $woStatusPatchSql = ", status = CASE WHEN status::text NOT IN ('completed', 'verified', 'closed', 'cancelled') THEN 'completed' ELSE status END";
+            }
+
+            $dueClause = ($statusVal === 'cancelled') ? 'due_at' : ':end_ts';
             $stUpdWo = $pdo->prepare("
                 UPDATE public.work_orders
                 SET assigned_user_id = :tech_id,
-                    due_at = :end_ts,
+                    due_at = {$dueClause},
                     updated_at = NOW()
+                    {$woStatusPatchSql}
                 WHERE id = :wo_id
             ");
-            $stUpdWo->execute([
+            $updParams = [
                 ':tech_id' => $newTechVal,
-                ':end_ts'  => $endIso,
                 ':wo_id'   => $woId,
-            ]);
+            ];
+            if ($statusVal !== 'cancelled') {
+                $updParams[':end_ts'] = $endIso;
+            }
+            $stUpdWo->execute($updParams);
 
             if (table_exists_wo($pdo, 'work_order_assignment_logs')) {
                 $stLog = $pdo->prepare("
@@ -492,6 +505,28 @@ $pdo->beginTransaction();
             }
 
             $pdo->commit();
+            try {
+                $notifyFile = __DIR__ . '/includes/line_notify.php';
+                if (file_exists($notifyFile)) {
+                    require_once $notifyFile;
+                }
+                $schedRecipients = array_values(array_unique(array_filter([
+                    $newTechVal,
+                    ($prevSched['assigned_user_id'] ?? $oldTechVal),
+                ])));
+                if ($woOrgId !== '' && !empty($schedRecipients)) {
+                    $woNoLabel = (string)($woTarget['wo_number'] ?? $woId);
+                    $reasonLabel = $reasonVal !== '' ? "\nเหตุผล: {$reasonVal}" : '';
+                    $msgSched = "📅 อัปเดตคิวนัดหมายใบงาน {$woNoLabel}\nสถานะคิว: {$statusVal}\nช่วงเวลา: {$startRaw} - {$endRaw}{$reasonLabel}";
+                    foreach ($schedRecipients as $rcUid) {
+                        if (function_exists('send_line_notify_to_user')) {
+                            send_line_notify_to_user($woOrgId, (string)$rcUid, $msgSched);
+                        }
+                    }
+                }
+            } catch (Throwable $notifyErr) {
+                error_log('[WO_SCHEDULE_NOTIFY_ERR] ' . $notifyErr->getMessage());
+            }
             $_SESSION['wo_flash'] = [
                 'type' => $overlapCount > 0 ? 'warning' : 'success',
                 'msg'  => $overlapCount > 0
@@ -1165,15 +1200,17 @@ if ($action === 'decide_cost_approval') {
     $rawDecision = strtolower(trim((string) ($_POST['decision'] ?? $_POST['cost_decision'] ?? '')));
 if (in_array($rawDecision, ['approve', 'approved', 'ok', 'yes'], true)) {
     $decision = 'approve';
-} elseif (in_array($rawDecision, ['revise', 'revision', 'revision_requested', 'reject', 'rejected'], true)) {
+} elseif (in_array($rawDecision, ['reject_cost', 'cost_rejected', 'reject', 'rejected', 'not_approved'], true)) {
+    $decision = 'reject_cost';
+} elseif (in_array($rawDecision, ['revise', 'revision', 'revision_requested'], true)) {
     $decision = 'revise';
 } else {
     $decision = $rawDecision;
 }
     $approvalNote = trim((string) ($_POST['approval_note'] ?? ''));
     if ($woId === '') { throw new RuntimeException('ไม่พบรหัสใบแจ้งซ่อม'); }
-    if (!in_array($decision, ['approve', 'revise'], true)) { throw new RuntimeException('ตัวเลือกการพิจารณาค่าใช้จ่ายไม่ถูกต้อง'); }
-    if ($decision === 'revise' && $approvalNote === '') { throw new RuntimeException('กรุณาระบุเหตุผลหรือสิ่งที่ต้องการให้ทบทวน'); }
+    if (!in_array($decision, ['approve', 'revise', 'reject_cost'], true)) { throw new RuntimeException('ตัวเลือกการพิจารณาค่าใช้จ่ายไม่ถูกต้อง'); }
+    if (in_array($decision, ['revise', 'reject_cost'], true) && $approvalNote === '') { throw new RuntimeException('กรุณาระบุเหตุผลหรือหมายเหตุการพิจารณาค่าใช้จ่าย'); }
     $curStmt = $pdo->prepare('SELECT * FROM work_orders WHERE id::text = :id AND organization_id::text = :org AND deleted_at IS NULL LIMIT 1');
     $curStmt->execute(['id' => $woId, 'org' => $orgId]);
     $woRow = $curStmt->fetch(PDO::FETCH_ASSOC);
@@ -1191,8 +1228,16 @@ if (in_array($rawDecision, ['approve', 'approved', 'ok', 'yes'], true)) {
     if ($currentCost <= 0) { throw new RuntimeException('ใบแจ้งซ่อมนี้ยังไม่มีรายการค่าใช้จ่ายที่ต้องพิจารณา'); }
     $curStatus = strtolower(trim((string) ($woRow['status'] ?? 'submitted')));
     $actorId = trim((string) ($userId ?? $user['id'] ?? ''));
-    $decisionTag = ($decision === 'approve') ? 'cost_approved' : 'cost_revision_requested';
-    $decisionLabel = ($decision === 'approve') ? 'อนุมัติค่าใช้จ่ายแล้ว' : 'ขอทบทวนค่าใช้จ่าย';
+    $decisionTag = match ($decision) {
+        'approve'     => 'cost_approved',
+        'reject_cost' => 'cost_rejected',
+        default       => 'cost_revision_requested',
+    };
+    $decisionLabel = match ($decision) {
+        'approve'     => 'อนุมัติค่าใช้จ่ายแล้ว',
+        'reject_cost' => 'ไม่อนุมัติงบประมาณ',
+        default       => 'ขอทบทวนค่าใช้จ่าย',
+    };
     $logNote = "[$decisionTag] $decisionLabel (" . number_format($currentCost, 2) . " บาท)" . ($approvalNote !== '' ? " — $approvalNote" : '');
     $pdo->beginTransaction();
     try {

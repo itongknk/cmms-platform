@@ -62,7 +62,9 @@ function fmtShortDt($val): string {
     return $ts !== false ? date('Y-m-d H:i', $ts) : $s;
 }
 
-$scope    = (string)($_GET['scope'] ?? 'calendar');
+$allowedScopes = ['calendar', 'work_orders', 'assets_cost'];
+$scopeRaw = strtolower(trim((string)($_GET['scope'] ?? 'calendar')));
+$scope    = in_array($scopeRaw, $allowedScopes, true) ? $scopeRaw : 'calendar';
 $format   = in_array((string)($_GET['format'] ?? 'print'), ['print', 'csv'], true) ? (string)$_GET['format'] : 'print';
 $view     = (string)($_GET['view'] ?? 'month');
 $dateRef  = (string)($_GET['date'] ?? date('Y-m-d'));
@@ -184,7 +186,7 @@ if ($format === 'csv') {
 
     $out = fopen('php://output', 'w');
     fwrite($out, "\xEF\xBB\xBF");
-    fputcsv($out, ['#', 'รหัส/เลขที่', 'สาขา', 'สายงาน/หมวดหมู่', 'หัวข้อ/รายการ', 'ความเร่งด่วน', 'สถานะ', 'กำหนดการ/ครบกำหนด']);
+    fputcsv($out, ['#', 'รหัส/เลขที่', 'สาขา', 'สายงาน/หมวดหมู่', 'หัวข้อ/รายการ', 'ความเร่งด่วน', 'สถานะ', 'ค่าใช้จ่าย (บาท)', 'กำหนดการ/ครบกำหนด']);
     foreach ($rows as $idx => $r) {
         fputcsv($out, [
             $idx + 1,
@@ -194,6 +196,7 @@ if ($format === 'csv') {
             (string)($r['title'] ?? ''),
             (string)($r['priority'] ?? ''),
             (string)($r['status'] ?? ''),
+            number_format((float)($r['cost_amount'] ?? 0), 2, '.', ''),
             fmtShortDt($r['due_at'] ?? ''),
         ]);
     }
@@ -242,7 +245,20 @@ $backHref = 'calendar.php?' . http_build_query(array_filter([
       <div class="card-body">
         <div class="d-flex justify-content-between align-items-start gap-2 mb-3">
           <div>
-            <h4 class="h4 mb-1">รายงานปฏิทินงานและกำหนดการ</h4>
+            <?php
+$scopeLabels = [
+    'calendar'    => 'รายงานปฏิทินงานและกำหนดการ',
+    'work_orders' => 'รายงานใบแจ้งซ่อมและค่าใช้จ่าย',
+    'assets_cost' => 'รายงานต้นทุนและการซ่อมรายอุปกรณ์',
+];
+?>
+<h4 class="h4 mb-1"><?= hExp($scopeLabels[$scope] ?? 'รายงานปฏิทินงานและกำหนดการ') ?></h4>
+<div class="d-flex flex-wrap gap-1 mb-2 no-print">
+  <?php foreach ($scopeLabels as $scKey => $scLabel): ?>
+    <?php $scUrl = 'export_report.php?' . http_build_query(array_merge($_GET, ['scope' => $scKey])); ?>
+    <a href="<?= hExp($scUrl) ?>" class="btn btn-xs btn-sm <?= $scope === $scKey ? 'btn-dark' : 'btn-outline-secondary' ?>"><?= hExp($scLabel) ?></a>
+  <?php endforeach; ?>
+</div>
             <div class="text-muted small">ออกรายงานเมื่อ <?= hExp(date('Y-m-d H:i:s')) ?> | จำนวน <?= count($rows) ?> รายการ</div>
           </div>
           <div class="d-flex gap-2 no-print">
@@ -267,13 +283,14 @@ $backHref = 'calendar.php?' . http_build_query(array_filter([
                 <th>หัวข้อ/รายการ</th>
                 <th>ความเร่งด่วน</th>
                 <th>สถานะ</th>
+                <th class="text-end">ค่าใช้จ่าย</th>
                 <th>กำหนดการ/ครบกำหนด</th>
               </tr>
             </thead>
             <tbody>
               <?php if (empty($rows)): ?>
                 <tr>
-                  <td colspan="8" class="text-center text-muted py-3">ไม่พบรายการตามเงื่อนไขที่เลือก</td>
+                  <td colspan="9" class="text-center text-muted py-3">ไม่พบรายการตามเงื่อนไขที่เลือก</td>
                 </tr>
               <?php else: ?>
                 <?php foreach ($rows as $i => $r): ?>
@@ -285,6 +302,7 @@ $backHref = 'calendar.php?' . http_build_query(array_filter([
                     <td><?= hExp($r['title'] ?? '') ?></td>
                     <td><?= hExp($r['priority'] ?? '') ?></td>
                     <td><?= hExp($r['status'] ?? '') ?></td>
+                    <td class="text-end"><?= number_format((float)($r['cost_amount'] ?? 0), 2) ?></td>
                     <td><?= hExp(fmtShortDt($r['due_at'] ?? '')) ?></td>
                   </tr>
                 <?php endforeach; ?>

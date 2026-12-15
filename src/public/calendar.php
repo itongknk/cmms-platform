@@ -297,7 +297,26 @@ function buildCalendarScopeCondition(string $alias, bool $hasAllBranches, array 
 
 function mapWorkOrderToCalendarEvent(array $row): array {
     $woNumber = trim((string) ($row['wo_number'] ?? ''));
-    $row['source_label'] = 'ใบแจ้งซ่อม';
+    $schedStatus = strtolower(trim((string) ($row['schedule_status'] ?? '')));
+    $costStatus = strtolower(trim((string) ($row['cost_approval_status'] ?? '')));
+    $techName = trim((string) ($row['assignee_name'] ?? ''));
+
+    $badges = ['ใบแจ้งซ่อม'];
+    if ($schedStatus !== '') {
+        $badges[] = 'คิว:' . $schedStatus;
+    }
+    if (in_array($costStatus, ['pending', 'pending_approval', 'requested'], true)) {
+        $badges[] = 'รออนุมัติงบ';
+    } elseif (in_array($costStatus, ['revision_requested', 'review_requested', 'rejected', 'not_approved'], true)) {
+        $badges[] = 'ทบทวน/ไม่อนุมัติงบ';
+    } elseif (in_array($costStatus, ['approved'], true)) {
+        $badges[] = 'อนุมัติงบแล้ว';
+    }
+    if ($techName !== '') {
+        $badges[] = 'ช่าง:' . $techName;
+    }
+
+    $row['source_label'] = implode(' · ', $badges);
     $row['target_url'] = $woNumber !== ''
         ? 'work_orders.php?q=' . urlencode($woNumber)
         : 'work_orders.php';
@@ -360,11 +379,26 @@ try {
                     THEN 'overdue'
                     ELSE COALESCE(wo.status::text, 'submitted')
                 END AS status,
-                COALESCE(wo.due_at, wo.started_at, wo.created_at) AS event_at
+                COALESCE(ws.scheduled_start, wo.due_at, wo.started_at, wo.created_at) AS event_at,
+                ws.scheduled_start,
+                ws.scheduled_end,
+                COALESCE(ws.schedule_status::text, '') AS schedule_status,
+                COALESCE(wo.cost_approval_status::text, '') AS cost_approval_status,
+                COALESCE(u.full_name, u.username, '') AS assignee_name
             FROM work_orders wo
             LEFT JOIN branches b ON b.id = wo.branch_id
+            LEFT JOIN users u ON u.id = COALESCE(ws_pick.assigned_user_id, wo.assigned_user_id)
+            LEFT JOIN LATERAL (
+                SELECT s.assigned_user_id, s.scheduled_start, s.scheduled_end, s.schedule_status
+                FROM public.work_order_schedules s
+                WHERE s.work_order_id = wo.id
+                  AND COALESCE(s.schedule_status::text, '') <> 'cancelled'
+                ORDER BY s.scheduled_start DESC NULLS LAST, s.id DESC
+                LIMIT 1
+            ) ws_pick ON TRUE
+            LEFT JOIN public.work_order_schedules ws ON ws.work_order_id = wo.id AND ws.scheduled_start = ws_pick.scheduled_start
             WHERE wo.deleted_at IS NULL
-              AND COALESCE(wo.due_at, wo.started_at, wo.created_at) BETWEEN :range_start AND :range_end
+              AND COALESCE(ws_pick.scheduled_start, wo.due_at, wo.started_at, wo.created_at) BETWEEN :range_start AND :range_end
               {$woScopeSql}
               {$woBranchFilterSql}
               {$woCategorySql}
