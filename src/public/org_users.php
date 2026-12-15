@@ -361,6 +361,9 @@ redirect_org_users('success', $msgCreated);
                     'by_id' => $user['id'],
                 ]);
 
+            $targetUserId = trim((string) ($targetUserId ?? $_POST['target_user_id'] ?? $_POST['user_id'] ?? ''));
+            $scopeMode    = (string) ($scopeMode ?? $_POST['scope_mode'] ?? 'branch');
+            $branchId     = trim((string) ($branchId ?? $_POST['branch_id'] ?? ''));
             $pdo->prepare('DELETE FROM user_branch_scopes WHERE user_id = :uid')->execute(['uid' => $targetUserId]);
             if ($scopeMode === 'all') {
                 $pdo->prepare(
@@ -402,19 +405,7 @@ redirect_org_users('success', $msgCreated);
             redirect_org_users('success', "บันทึกการแก้ไขข้อมูลของ {$fullName} ({$username}) เรียบร้อยแล้ว");
         }
 
-        $pdo->prepare('DELETE FROM user_branch_scopes WHERE user_id = :uid AND organization_id = :org_id')
-            ->execute(['uid' => $targetUserId, 'org_id' => $orgId]);
-        if ($scopeMode === 'all') {
-            $pdo->prepare(
-                "INSERT INTO user_branch_scopes (user_id, organization_id, scope_type)
-                 VALUES (:uid, :org_id, 'all_branches')"
-            )->execute(['uid' => $targetUserId, 'org_id' => $orgId]);
-        } elseif ($branchId !== '') {
-            $pdo->prepare(
-                "INSERT INTO user_branch_scopes (user_id, organization_id, branch_id, scope_type)
-                 VALUES (:uid, :org_id, :bid, 'branch')"
-            )->execute(['uid' => $targetUserId, 'org_id' => $orgId, 'bid' => $branchId]);
-        } elseif ($action === 'toggle_user_line_notify') {
+        elseif ($action === 'toggle_user_line_notify') {
     if (!can('identity.manage')) {
         throw new RuntimeException('ไม่มีสิทธิ์จัดการการแจ้งเตือนผู้ใช้งาน');
     }
