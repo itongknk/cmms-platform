@@ -424,7 +424,12 @@ try {
                     THEN 'overdue'
                     ELSE ce.status
                 END AS status,
-                ce.starts_at AS event_at
+                ce.starts_at AS event_at,
+                NULL::timestamptz AS scheduled_start,
+                ce.ends_at AS scheduled_end,
+                ''::text AS schedule_status,
+                ''::text AS cost_approval_status,
+                COALESCE(ce.assigned_label, '')::text AS assignee_name
             FROM central_calendar_events ce
             LEFT JOIN branches b ON b.id = ce.branch_id
             WHERE ce.starts_at BETWEEN :range_start2 AND :range_end2

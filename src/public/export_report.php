@@ -103,7 +103,7 @@ if ($pdo instanceof PDO) {
                         COALESCE(NULLIF(TRIM(wo.title), ''), COALESCE(NULLIF(TRIM(wo.description), ''), '')) AS title,
                         COALESCE(NULLIF(TRIM(wo.priority), ''), 'normal') AS priority,
                         COALESCE(NULLIF(TRIM(wo.status), ''), '') AS status,
-                        COALESCE(wo.total_cost, wo.actual_cost, wo.estimated_cost, wo.cost, 0) AS cost_amount,
+                        COALESCE(wo.actual_cost, wo.estimated_cost, 0) AS cost_amount,
                         COALESCE(wo.due_at, wo.started_at, wo.created_at) AS due_at,
                         wo.branch_id AS branch_id,
                         wo.id::text AS wo_id_key
@@ -154,7 +154,7 @@ if ($pdo instanceof PDO) {
                     LEFT JOIN LATERAL (
                         SELECT
                             COUNT(*) AS wo_cnt,
-                            COALESCE(SUM(COALESCE(w.total_cost, w.actual_cost, w.repair_cost, w.estimated_cost, w.cost, 0)), 0) AS total_repair_cost,
+                            COALESCE(SUM(COALESCE(w.actual_cost, w.estimated_cost, 0)), 0) AS total_repair_cost,
                             MAX(COALESCE(w.due_at, w.created_at)) AS last_wo_at
                         FROM work_orders w
                         WHERE w.deleted_at IS NULL
@@ -194,7 +194,7 @@ if ($pdo instanceof PDO) {
                         COALESCE(NULLIF(TRIM(wo.title), ''), COALESCE(NULLIF(TRIM(wo.description), ''), '')) AS title,
                         COALESCE(NULLIF(TRIM(wo.priority), ''), 'normal') AS priority,
                         COALESCE(NULLIF(TRIM(wo.status), ''), '') AS status,
-                        COALESCE(wo.total_cost, wo.actual_cost, wo.estimated_cost, wo.cost, 0) AS cost_amount,
+                        COALESCE(wo.actual_cost, wo.estimated_cost, 0) AS cost_amount,
                         COALESCE(wo.due_at, wo.started_at, wo.created_at) AS due_at,
                         wo.branch_id AS branch_id
                     FROM work_orders wo
