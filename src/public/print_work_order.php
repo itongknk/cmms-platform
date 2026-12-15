@@ -123,6 +123,65 @@ $locationVal = (string) ($wo['location_detail'] ?? $wo['location'] ?? '-');
 $createdAt = (string) ($wo['created_at'] ?? '-');
 $dueAt = (string) ($wo['due_at'] ?? '-');
 
+$costApprovalLabel = 'ยังไม่ส่งขออนุมัติงบ';
+$costApprovalNote = '';
+$latestScheduleText = '-';
+
+try {
+    $stLog = $pdo->prepare("
+        SELECT comment
+        FROM work_order_status_logs
+        WHERE work_order_id::text = :wid
+          AND (comment LIKE '[cost_approved]%' OR comment LIKE '[cost_revision_requested]%' OR comment LIKE '[cost_rejected]%' OR comment LIKE '[cost_approval_requested]%')
+        ORDER BY created_at DESC
+        LIMIT 1
+    ");
+    $stLog->execute([':wid' => (string)($wo['id'] ?? '')]);
+    $lgComment = (string)($stLog->fetchColumn() ?: '');
+    if ($lgComment !== '') {
+        if (str_starts_with($lgComment, '[cost_approved]')) {
+            $costApprovalLabel = 'อนุมัติค่าใช้จ่ายแล้ว';
+        } elseif (str_starts_with($lgComment, '[cost_rejected]')) {
+            $costApprovalLabel = 'ไม่อนุมัติงบประมาณ';
+        } elseif (str_starts_with($lgComment, '[cost_revision_requested]')) {
+            $costApprovalLabel = 'ขอทบทวนค่าใช้จ่าย';
+        } elseif (str_starts_with($lgComment, '[cost_approval_requested]')) {
+            $costApprovalLabel = 'รออนุมัติค่าใช้จ่าย';
+        }
+        if (preg_match('/—\s*(.+)$/u', $lgComment, $mNote)) {
+            $costApprovalNote = trim((string)$mNote[1]);
+        }
+    }
+} catch (Throwable $e) {}
+
+try {
+    $stSch = $pdo->prepare("
+        SELECT s.scheduled_start, s.scheduled_end, COALESCE(s.schedule_status::text, '') AS schedule_status,
+               COALESCE(u.full_name, u.username, '') AS tech_name
+        FROM public.work_order_schedules s
+        LEFT JOIN users u ON u.id = s.assigned_user_id
+        WHERE s.work_order_id = :wid
+          AND COALESCE(s.schedule_status::text, '') <> 'cancelled'
+        ORDER BY s.scheduled_start DESC NULLS LAST, s.id DESC
+        LIMIT 1
+    ");
+    $stSch->execute([':wid' => (string)($wo['id'] ?? '')]);
+    $schRow = $stSch->fetch(PDO::FETCH_ASSOC);
+    if ($schRow) {
+        $startStr = trim((string)($schRow['scheduled_start'] ?? ''));
+        $techStr = trim((string)($schRow['tech_name'] ?? ''));
+        $stStr = trim((string)($schRow['schedule_status'] ?? ''));
+        $parts = array_filter([
+            $startStr !== '' ? 'นัด ' . $startStr : '',
+            $techStr !== '' ? 'ช่าง: ' . $techStr : '',
+            $stStr !== '' ? '(' . $stStr . ')' : '',
+        ]);
+        if ($parts) {
+            $latestScheduleText = implode(' · ', $parts);
+        }
+    }
+} catch (Throwable $e) {}
+
 $estCost = 0.0;
 foreach (['estimated_cost', 'actual_cost', 'total_cost', 'cost'] as $ck) {
     if (isset($wo[$ck]) && is_numeric((string) $wo[$ck]) && (float) $wo[$ck] > 0) {
@@ -205,6 +264,12 @@ foreach (['estimated_cost', 'actual_cost', 'total_cost', 'cost'] as $ck) {
         <td><?= ewo($assetVal) ?></td>
         <th class="table-light">จุดติดตั้ง</th>
         <td><?= ewo($locationVal) ?></td>
+      </tr>
+      <tr>
+        <th class="table-light">สถานะอนุมัติงบ</th>
+        <td><?= ewo($costApprovalLabel . ($costApprovalNote !== '' ? ' (' . $costApprovalNote . ')' : '')) ?></td>
+        <th class="table-light">คิวนัดหมายล่าสุด</th>
+        <td><?= ewo($latestScheduleText) ?></td>
       </tr>
       <tr>
         <th class="table-light">หัวข้อปัญหา</th>
