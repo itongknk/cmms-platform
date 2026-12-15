@@ -1371,31 +1371,38 @@ if (!empty($issueSelection['issue_title_snapshot']) && trim((string)($title ?? '
     $title = $issueSelection['issue_title_snapshot'];
 }
 $pdo->beginTransaction();
-    $pdo->prepare('UPDATE work_orders SET ' . implode(', ', $setClauses) . ' WHERE id::text = :id')
-        ->execute($updParams);
+    try {
+        $pdo->prepare('UPDATE work_orders SET ' . implode(', ', $setClauses) . ' WHERE id::text = :id')
+            ->execute($updParams);
 
-    if (table_exists_wo($pdo, 'work_order_status_logs')) {
-        $logCols = get_columns_wo($pdo, 'work_order_status_logs');
-        if (isset($logCols['to_status'])) {
-            $insLogSql = 'INSERT INTO work_order_status_logs (work_order_id, from_status, to_status, changed_by, comment';
-            $insLogVals = 'VALUES (:wo_id, :from_st, :to_st, :uid, :note';
-            $logParams = [
-                'wo_id'   => (string) $woRow['id'],
-                'from_st' => $oldStatus,
-                'to_st'   => $newStatus,
-                'uid'     => $userId !== '' ? $userId : null,
-                'note'    => $combinedLogNote,
-            ];
-            if (isset($logCols['total_cost']) && $hasCostInput) {
-                $insLogSql .= ', total_cost';
-                $insLogVals .= ', :log_cost';
-                $logParams['log_cost'] = $parsedCost;
+        if (table_exists_wo($pdo, 'work_order_status_logs')) {
+            $logCols = get_columns_wo($pdo, 'work_order_status_logs');
+            if (isset($logCols['to_status'])) {
+                $insLogSql = 'INSERT INTO work_order_status_logs (work_order_id, from_status, to_status, changed_by, comment';
+                $insLogVals = 'VALUES (:wo_id, :from_st, :to_st, :uid, :note';
+                $logParams = [
+                    'wo_id'   => (string) $woRow['id'],
+                    'from_st' => $oldStatus,
+                    'to_st'   => $newStatus,
+                    'uid'     => $userId !== '' ? $userId : null,
+                    'note'    => $combinedLogNote,
+                ];
+                if (isset($logCols['total_cost']) && $hasCostInput) {
+                    $insLogSql .= ', total_cost';
+                    $insLogVals .= ', :log_cost';
+                    $logParams['log_cost'] = $parsedCost;
+                }
+                $insLogSql .= ') ' . $insLogVals . ')';
+                $pdo->prepare($insLogSql)->execute($logParams);
             }
-            $insLogSql .= ') ' . $insLogVals . ')';
-            $pdo->prepare($insLogSql)->execute($logParams);
         }
+        $pdo->commit();
+    } catch (Throwable $e) {
+        if ($pdo->inTransaction()) {
+            $pdo->rollBack();
+        }
+        throw $e;
     }
-    $pdo->commit();
 
     if (strtolower(trim((string) ($_POST['cost_request_mode'] ?? ''))) === 'request_approval') {
         if (table_exists_wo($pdo, 'work_order_status_logs')) {
@@ -1634,7 +1641,7 @@ if (!empty($workOrders) && function_exists('table_exists_wo') && table_exists_wo
     $__allWoIds = array_values(array_unique(array_filter(array_map(static fn($r) => trim((string) ($r['id'] ?? '')), $workOrders))));
     if (!empty($__allWoIds)) {
         $__ph = implode(',', array_fill(0, count($__allWoIds), '?'));
-        $__logStmt = $pdo->prepare("SELECT work_order_id, comment, created_at FROM work_order_status_logs WHERE work_order_id::text IN ({$__ph}) AND (comment LIKE '[cost_approved]%' OR comment LIKE '[cost_revision_requested]%' OR comment LIKE '[cost_approval_requested]%') ORDER BY created_at DESC");
+        $__logStmt = $pdo->prepare("SELECT work_order_id, comment, created_at FROM work_order_status_logs WHERE work_order_id::text IN ({$__ph}) AND (comment LIKE '[cost_approved]%' OR comment LIKE '[cost_revision_requested]%' OR comment LIKE '[cost_rejected]%' OR comment LIKE '[cost_approval_requested]%') ORDER BY created_at DESC");
         $__logStmt->execute($__allWoIds);
         foreach ($__logStmt->fetchAll(PDO::FETCH_ASSOC) as $__lg) {
             $__wk = trim((string) ($__lg['work_order_id'] ?? ''));
@@ -1643,6 +1650,7 @@ if (!empty($workOrders) && function_exists('table_exists_wo') && table_exists_wo
             $__st = 'pending';
             if (str_starts_with($__cm, '[cost_approved]')) { $__st = 'approved'; }
             elseif (str_starts_with($__cm, '[cost_revision_requested]')) { $__st = 'revision_requested'; }
+            elseif (str_starts_with($__cm, '[cost_rejected]')) { $__st = 'rejected'; }
             elseif (str_starts_with($__cm, '[cost_approval_requested]')) { $__st = 'pending'; }
             $__nt = '';
             if (preg_match('/—\s*(.+)$/u', $__cm, $__m)) { $__nt = trim((string) $__m[1]); }
@@ -2412,6 +2420,8 @@ $__mCanClaimWo = !$isExecReadOnly && (bool) $canUpdateWorkOrder
                               <span class="badge bg-success">อนุมัติค่าใช้จ่ายแล้ว</span>
                             <?php elseif ($__curApprovalStatus === 'revision_requested'): ?>
                               <span class="badge bg-danger">ขอทบทวนค่าใช้จ่าย</span>
+                            <?php elseif ($__curApprovalStatus === 'rejected'): ?>
+                              <span class="badge bg-dark">ไม่อนุมัติงบประมาณ</span>
                             <?php endif; ?>
                           </div>
                           <?php if ($__curApprovalNote !== ''): ?>
@@ -2565,6 +2575,8 @@ $__canClaimWo = !$isExecReadOnly && (bool) $canUpdateWorkOrder
                               <span class="badge bg-success">อนุมัติค่าใช้จ่ายแล้ว</span>
                             <?php elseif ($__curApprovalStatus === 'revision_requested'): ?>
                               <span class="badge bg-danger">ขอทบทวนค่าใช้จ่าย</span>
+                            <?php elseif ($__curApprovalStatus === 'rejected'): ?>
+                              <span class="badge bg-dark">ไม่อนุมัติงบประมาณ</span>
                             <?php endif; ?>
                           </div>
                           <?php if ($__curApprovalNote !== ''): ?>
@@ -2582,6 +2594,8 @@ $__canClaimWo = !$isExecReadOnly && (bool) $canUpdateWorkOrder
       <span class="badge bg-success">อนุมัติค่าใช้จ่ายแล้ว (<?= number_format($__rowCostVal, 2) ?> บาท)</span>
     <?php elseif ($__curApprovalStatus === 'revision_requested'): ?>
       <span class="badge bg-danger">ขอทบทวนค่าใช้จ่าย (<?= number_format($__rowCostVal, 2) ?> บาท)</span>
+    <?php elseif ($__curApprovalStatus === 'rejected'): ?>
+      <span class="badge bg-dark">ไม่อนุมัติงบประมาณ (<?= number_format($__rowCostVal, 2) ?> บาท)</span>
     <?php endif; ?>
     <?php if ($__curApprovalNote !== ''): ?>
       <span class="small text-muted">หมายเหตุ: <?= h($__curApprovalNote) ?></span>
