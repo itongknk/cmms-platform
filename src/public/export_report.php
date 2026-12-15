@@ -75,6 +75,7 @@ $q        = trim((string)($_GET['q'] ?? ''));
 $orgFilter = trim((string)($_SESSION['organization_id'] ?? $_SESSION['org_id'] ?? $_GET['organization_id'] ?? ''));
 
 $rows = [];
+$totalCostAmount = 0.0;
 $dbError = '';
 
 if ($pdo instanceof PDO) {
@@ -276,6 +277,7 @@ if ($pdo instanceof PDO) {
     } catch (Throwable $e) {
         $dbError = $e->getMessage();
         $rows = [];
+$totalCostAmount = 0.0;
     }
 }
 
@@ -292,7 +294,10 @@ if ($format === 'csv') {
     $out = fopen('php://output', 'w');
     fwrite($out, "\xEF\xBB\xBF");
     fputcsv($out, ['#', 'รหัส/เลขที่', 'สาขา', 'สายงาน/หมวดหมู่', 'หัวข้อ/รายการ', 'ความเร่งด่วน', 'สถานะ', 'ค่าใช้จ่าย (บาท)', 'กำหนดการ/ครบกำหนด']);
+    $csvTotalCost = 0.0;
     foreach ($rows as $idx => $r) {
+        $rowCostVal = (float)($r['cost_amount'] ?? 0);
+        $csvTotalCost += $rowCostVal;
         fputcsv($out, [
             $idx + 1,
             (string)($r['code'] ?? ''),
@@ -301,10 +306,11 @@ if ($format === 'csv') {
             (string)($r['title'] ?? ''),
             (string)($r['priority'] ?? ''),
             (string)($r['status'] ?? ''),
-            number_format((float)($r['cost_amount'] ?? 0), 2, '.', ''),
+            number_format($rowCostVal, 2, '.', ''),
             fmtShortDt($r['due_at'] ?? ''),
         ]);
     }
+    fputcsv($out, ['', '', '', '', '', '', 'รวมค่าใช้จ่ายทั้งหมด', number_format($csvTotalCost, 2, '.', ''), '']);
     fclose($out);
     exit;
 }
@@ -364,7 +370,13 @@ $scopeLabels = [
     <a href="<?= hExp($scUrl) ?>" class="btn btn-xs btn-sm <?= $scope === $scKey ? 'btn-dark' : 'btn-outline-secondary' ?>"><?= hExp($scLabel) ?></a>
   <?php endforeach; ?>
 </div>
-            <div class="text-muted small">ออกรายงานเมื่อ <?= hExp(date('Y-m-d H:i:s')) ?> | จำนวน <?= count($rows) ?> รายการ</div>
+            <?php
+$totalCostAmount = 0.0;
+foreach ($rows as $__rCost) {
+    $totalCostAmount += (float)($__rCost['cost_amount'] ?? 0);
+}
+?>
+<div class="text-muted small">ออกรายงานเมื่อ <?= hExp(date('Y-m-d H:i:s')) ?> | จำนวน <?= count($rows) ?> รายการ | ยอดรวมค่าใช้จ่าย <?= number_format($totalCostAmount, 2) ?> บาท</div>
           </div>
           <div class="d-flex gap-2 no-print">
             <button type="button" onclick="window.print()" class="btn btn-primary btn-sm">พิมพ์ / บันทึก PDF</button>
