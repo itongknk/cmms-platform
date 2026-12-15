@@ -644,19 +644,15 @@ function cmms_find_cost_approver_user_ids(string $orgId, ?string $branchId = nul
 
     if ($hasBranchScopeFilter && $branchId !== null && trim($branchId) !== '') {
         $sql .= "
-          AND (
-              EXISTS (
-                  SELECT 1 FROM user_branch_scopes ubs
-                  WHERE ubs.user_id = u.id
-                    AND (
-                        LOWER(COALESCE(ubs.scope_type, '')) IN ('all', 'all_branches', 'organization')
-                        OR ubs.branch_id = ?
-                    )
-              )
-              OR u.branch_id = ?
+          AND EXISTS (
+              SELECT 1 FROM user_branch_scopes ubs
+              WHERE ubs.user_id = u.id
+                AND (
+                    LOWER(COALESCE(ubs.scope_type, '')) IN ('all', 'all_branches', 'organization')
+                    OR ubs.branch_id = ?
+                )
           )
         ";
-        $params[] = trim($branchId);
         $params[] = trim($branchId);
     }
 
