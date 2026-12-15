@@ -387,7 +387,6 @@ try {
                 COALESCE(u.full_name, u.username, '') AS assignee_name
             FROM work_orders wo
             LEFT JOIN branches b ON b.id = wo.branch_id
-            LEFT JOIN users u ON u.id = COALESCE(ws_pick.assigned_user_id, wo.assigned_user_id)
             LEFT JOIN LATERAL (
                 SELECT s.assigned_user_id, s.scheduled_start, s.scheduled_end, s.schedule_status
                 FROM public.work_order_schedules s
@@ -396,6 +395,7 @@ try {
                 ORDER BY s.scheduled_start DESC NULLS LAST, s.id DESC
                 LIMIT 1
             ) ws_pick ON TRUE
+            LEFT JOIN users u ON u.id = COALESCE(ws_pick.assigned_user_id, wo.assigned_user_id)
             LEFT JOIN public.work_order_schedules ws ON ws.work_order_id = wo.id AND ws.scheduled_start = ws_pick.scheduled_start
             WHERE wo.deleted_at IS NULL
               AND COALESCE(ws_pick.scheduled_start, wo.due_at, wo.started_at, wo.created_at) BETWEEN :range_start AND :range_end
