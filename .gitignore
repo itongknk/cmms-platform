@@ -6,3 +6,5 @@ backups/
 *.bak
 
 src/public/uploads/
+
+docker-compose.override.yml
