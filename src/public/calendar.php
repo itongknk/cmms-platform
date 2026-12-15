@@ -383,7 +383,7 @@ try {
                 ws.scheduled_start,
                 ws.scheduled_end,
                 COALESCE(ws.schedule_status::text, '') AS schedule_status,
-                COALESCE(wo.cost_approval_status::text, '') AS cost_approval_status,
+                ''::text AS cost_approval_status,
                 COALESCE(u.full_name, u.username, '') AS assignee_name
             FROM work_orders wo
             LEFT JOIN branches b ON b.id = wo.branch_id
