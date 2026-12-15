@@ -79,94 +79,199 @@ $dbError = '';
 
 if ($pdo instanceof PDO) {
     try {
-        $woSql = "SELECT
-                    COALESCE(NULLIF(TRIM(wo.wo_number), ''), 'WO-' || wo.id::text) AS code,
-                    COALESCE(b.name, '') AS branch_name,
-                    COALESCE(NULLIF(TRIM(wo.service_domain), ''), NULLIF(TRIM(wo.wo_type), ''), 'งานซ่อม') AS category,
-                    COALESCE(NULLIF(TRIM(wo.title), ''), COALESCE(NULLIF(TRIM(wo.description), ''), '')) AS title,
-                    COALESCE(NULLIF(TRIM(wo.priority), ''), 'normal') AS priority,
-                    COALESCE(NULLIF(TRIM(wo.status), ''), '') AS status,
-                    COALESCE(wo.total_cost, wo.actual_cost, wo.estimated_cost, wo.cost, 0) AS cost_amount,
-                    COALESCE(wo.due_at, wo.started_at, wo.created_at) AS due_at,
-                    wo.branch_id AS branch_id
-                FROM work_orders wo
-                LEFT JOIN branches b ON b.id = wo.branch_id
-                WHERE wo.deleted_at IS NULL";
-        $woParams = [];
+        $hasWoOrgCol = false;
+        $hasAssetOrgCol = false;
+        $hasAssetBranchCol = false;
+        try {
+            $colStmt = $pdo->prepare("SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name IN ('work_orders', 'assets')");
+            $colStmt->execute();
+            foreach ($colStmt->fetchAll(PDO::FETCH_ASSOC) as $cRow) {
+                $tName = (string)($cRow['table_name'] ?? '');
+                $cName = (string)($cRow['column_name'] ?? '');
+                if ($tName === 'work_orders' && $cName === 'organization_id') { $hasWoOrgCol = true; }
+                if ($tName === 'assets' && $cName === 'organization_id') { $hasAssetOrgCol = true; }
+                if ($tName === 'assets' && $cName === 'branch_id') { $hasAssetBranchCol = true; }
+            }
+        } catch (Throwable $colErr) {}
 
-        if ($orgFilter !== '') {
-            $woSql .= " AND wo.organization_id::text = :org_id";
-            $woParams[':org_id'] = $orgFilter;
-        }
-                if ($branchId !== '' && strtolower($branchId) !== 'all' && ctype_digit($branchId)) {
-            $woSql .= " AND wo.branch_id = :branch_id";
-            $woParams[':branch_id'] = (int)$branchId;
-        }
-        if ($category !== '' && strtolower($category) !== 'all') {
-            $woSql .= " AND (LOWER(COALESCE(wo.service_domain, '')) = LOWER(:category) OR LOWER(COALESCE(wo.wo_type, '')) = LOWER(:category2))";
-            $woParams[':category'] = $category;
-            $woParams[':category2'] = $category;
-        }
-        if ($status !== '' && strtolower($status) !== 'all') {
-            $woSql .= " AND LOWER(COALESCE(wo.status, '')) = LOWER(:status)";
-            $woParams[':status'] = $status;
-        }
-        if ($q !== '') {
-            $woSql .= " AND (COALESCE(wo.wo_number, '') ILIKE :q OR COALESCE(wo.title, '') ILIKE :q OR COALESCE(wo.description, '') ILIKE :q OR COALESCE(b.name, '') ILIKE :q)";
-            $woParams[':q'] = '%' . $q . '%';
-        }
-        $woSql .= " ORDER BY due_at DESC NULLS LAST LIMIT 200";
-        $stWo = $pdo->prepare($woSql);
-        $stWo->execute($woParams);
-        $woRows = $stWo->fetchAll(PDO::FETCH_ASSOC) ?: [];
+        if ($scope === 'work_orders') {
+            $woSql = "SELECT
+                        COALESCE(NULLIF(TRIM(wo.wo_number), ''), 'WO-' || wo.id::text) AS code,
+                        COALESCE(b.name, '') AS branch_name,
+                        COALESCE(NULLIF(TRIM(wo.service_domain), ''), NULLIF(TRIM(wo.wo_type), ''), 'งานซ่อม') AS category,
+                        COALESCE(NULLIF(TRIM(wo.title), ''), COALESCE(NULLIF(TRIM(wo.description), ''), '')) AS title,
+                        COALESCE(NULLIF(TRIM(wo.priority), ''), 'normal') AS priority,
+                        COALESCE(NULLIF(TRIM(wo.status), ''), '') AS status,
+                        COALESCE(wo.total_cost, wo.actual_cost, wo.estimated_cost, wo.cost, 0) AS cost_amount,
+                        COALESCE(wo.due_at, wo.started_at, wo.created_at) AS due_at,
+                        wo.branch_id AS branch_id,
+                        wo.id::text AS wo_id_key
+                    FROM work_orders wo
+                    LEFT JOIN branches b ON b.id = wo.branch_id
+                    WHERE wo.deleted_at IS NULL";
+            $woParams = [];
+            if ($orgFilter !== '' && $hasWoOrgCol) {
+                $woSql .= " AND wo.organization_id::text = :org_id";
+                $woParams[':org_id'] = $orgFilter;
+            }
+            if ($branchId !== '' && strtolower($branchId) !== 'all' && ctype_digit($branchId)) {
+                $woSql .= " AND wo.branch_id = :branch_id";
+                $woParams[':branch_id'] = (int)$branchId;
+            }
+            if ($category !== '' && strtolower($category) !== 'all') {
+                $woSql .= " AND (LOWER(COALESCE(wo.service_domain, '')) = LOWER(:category) OR LOWER(COALESCE(wo.wo_type, '')) = LOWER(:category2))";
+                $woParams[':category'] = $category;
+                $woParams[':category2'] = $category;
+            }
+            if ($status !== '' && strtolower($status) !== 'all') {
+                $woSql .= " AND LOWER(COALESCE(wo.status, '')) = LOWER(:status)";
+                $woParams[':status'] = $status;
+            }
+            if ($q !== '') {
+                $woSql .= " AND (COALESCE(wo.wo_number, '') ILIKE :q OR COALESCE(wo.title, '') ILIKE :q OR COALESCE(wo.description, '') ILIKE :q OR COALESCE(b.name, '') ILIKE :q)";
+                $woParams[':q'] = '%' . $q . '%';
+            }
+            $woSql .= " ORDER BY due_at DESC NULLS LAST LIMIT 300";
+            $stWo = $pdo->prepare($woSql);
+            $stWo->execute($woParams);
+            $rows = $stWo->fetchAll(PDO::FETCH_ASSOC) ?: [];
+        } elseif ($scope === 'assets_cost') {
+            $brJoinSql = $hasAssetBranchCol ? "LEFT JOIN branches b ON b.id = a.branch_id" : "";
+            $brSelectSql = $hasAssetBranchCol ? "COALESCE(b.name, '')" : "''";
+            $woOrgWhere = ($orgFilter !== '' && $hasWoOrgCol) ? " AND w.organization_id::text = :org_id_sub" : "";
+            $astSql = "SELECT
+                        COALESCE(NULLIF(TRIM(a.asset_code), ''), 'AST-' || a.id::text) AS code,
+                        {$brSelectSql} AS branch_name,
+                        COALESCE(NULLIF(TRIM(a.category_name), ''), NULLIF(TRIM(a.category_code), ''), 'อุปกรณ์') AS category,
+                        COALESCE(NULLIF(TRIM(a.name), ''), '') || CASE WHEN COALESCE(a.serial_number, '') <> '' THEN ' (S/N: ' || a.serial_number || ')' ELSE '' END AS title,
+                        COALESCE(NULLIF(TRIM(a.status), ''), 'active') AS priority,
+                        'ใบซ่อม ' || COALESCE(agg.wo_cnt, 0)::text || ' รายการ' AS status,
+                        COALESCE(agg.total_repair_cost, 0) AS cost_amount,
+                        agg.last_wo_at AS due_at
+                    FROM assets a
+                    {$brJoinSql}
+                    LEFT JOIN LATERAL (
+                        SELECT
+                            COUNT(*) AS wo_cnt,
+                            COALESCE(SUM(COALESCE(w.total_cost, w.actual_cost, w.repair_cost, w.estimated_cost, w.cost, 0)), 0) AS total_repair_cost,
+                            MAX(COALESCE(w.due_at, w.created_at)) AS last_wo_at
+                        FROM work_orders w
+                        WHERE w.deleted_at IS NULL
+                          AND w.asset_id = a.id
+                          {$woOrgWhere}
+                    ) agg ON TRUE
+                    WHERE 1=1";
+            $astParams = [];
+            if ($orgFilter !== '' && $hasWoOrgCol) {
+                $astParams[':org_id_sub'] = $orgFilter;
+            }
+            if ($orgFilter !== '' && $hasAssetOrgCol) {
+                $astSql .= " AND a.organization_id::text = :org_id";
+                $astParams[':org_id'] = $orgFilter;
+            }
+            if ($branchId !== '' && strtolower($branchId) !== 'all' && ctype_digit($branchId) && $hasAssetBranchCol) {
+                $astSql .= " AND a.branch_id = :branch_id";
+                $astParams[':branch_id'] = (int)$branchId;
+            }
+            if ($status !== '' && strtolower($status) !== 'all') {
+                $astSql .= " AND LOWER(COALESCE(a.status, '')) = LOWER(:status)";
+                $astParams[':status'] = $status;
+            }
+            if ($q !== '') {
+                $astSql .= " AND (COALESCE(a.asset_code, '') ILIKE :q OR COALESCE(a.name, '') ILIKE :q OR COALESCE(a.serial_number, '') ILIKE :q)";
+                $astParams[':q'] = '%' . $q . '%';
+            }
+            $astSql .= " ORDER BY cost_amount DESC NULLS LAST, code ASC LIMIT 300";
+            $stAst = $pdo->prepare($astSql);
+            $stAst->execute($astParams);
+            $rows = $stAst->fetchAll(PDO::FETCH_ASSOC) ?: [];
+        } else {
+            $woSql = "SELECT
+                        COALESCE(NULLIF(TRIM(wo.wo_number), ''), 'WO-' || wo.id::text) AS code,
+                        COALESCE(b.name, '') AS branch_name,
+                        COALESCE(NULLIF(TRIM(wo.service_domain), ''), NULLIF(TRIM(wo.wo_type), ''), 'งานซ่อม') AS category,
+                        COALESCE(NULLIF(TRIM(wo.title), ''), COALESCE(NULLIF(TRIM(wo.description), ''), '')) AS title,
+                        COALESCE(NULLIF(TRIM(wo.priority), ''), 'normal') AS priority,
+                        COALESCE(NULLIF(TRIM(wo.status), ''), '') AS status,
+                        COALESCE(wo.total_cost, wo.actual_cost, wo.estimated_cost, wo.cost, 0) AS cost_amount,
+                        COALESCE(wo.due_at, wo.started_at, wo.created_at) AS due_at,
+                        wo.branch_id AS branch_id
+                    FROM work_orders wo
+                    LEFT JOIN branches b ON b.id = wo.branch_id
+                    WHERE wo.deleted_at IS NULL";
+            $woParams = [];
 
-        $evSql = "SELECT
-                    COALESCE(NULLIF(TRIM(ev.assigned_label), ''), 'CAL-' || ev.id::text) AS code,
-                    COALESCE(b.name, '') AS branch_name,
-                    COALESCE(NULLIF(TRIM(ev.event_type), ''), 'ปฏิทินส่วนกลาง') AS category,
-                    COALESCE(NULLIF(TRIM(ev.title), ''), COALESCE(NULLIF(TRIM(ev.description), ''), '')) AS title,
-                    COALESCE(NULLIF(TRIM(ev.priority), ''), 'normal') AS priority,
-                    COALESCE(NULLIF(TRIM(ev.status), ''), '') AS status,
-                    COALESCE(ev.starts_at, ev.ends_at, ev.created_at) AS due_at,
-                    ev.branch_id AS branch_id
-                FROM central_calendar_events ev
-                LEFT JOIN branches b ON b.id = ev.branch_id
-                WHERE 1=1";
-        $evParams = [];
+            if ($orgFilter !== '' && $hasWoOrgCol) {
+                $woSql .= " AND wo.organization_id::text = :org_id";
+                $woParams[':org_id'] = $orgFilter;
+            }
+            if ($branchId !== '' && strtolower($branchId) !== 'all' && ctype_digit($branchId)) {
+                $woSql .= " AND wo.branch_id = :branch_id";
+                $woParams[':branch_id'] = (int)$branchId;
+            }
+            if ($category !== '' && strtolower($category) !== 'all') {
+                $woSql .= " AND (LOWER(COALESCE(wo.service_domain, '')) = LOWER(:category) OR LOWER(COALESCE(wo.wo_type, '')) = LOWER(:category2))";
+                $woParams[':category'] = $category;
+                $woParams[':category2'] = $category;
+            }
+            if ($status !== '' && strtolower($status) !== 'all') {
+                $woSql .= " AND LOWER(COALESCE(wo.status, '')) = LOWER(:status)";
+                $woParams[':status'] = $status;
+            }
+            if ($q !== '') {
+                $woSql .= " AND (COALESCE(wo.wo_number, '') ILIKE :q OR COALESCE(wo.title, '') ILIKE :q OR COALESCE(wo.description, '') ILIKE :q OR COALESCE(b.name, '') ILIKE :q)";
+                $woParams[':q'] = '%' . $q . '%';
+            }
+            $woSql .= " ORDER BY due_at DESC NULLS LAST LIMIT 200";
+            $stWo = $pdo->prepare($woSql);
+            $stWo->execute($woParams);
+            $woRows = $stWo->fetchAll(PDO::FETCH_ASSOC) ?: [];
 
-        if ($orgFilter !== '') {
-            $woSql .= " AND wo.organization_id::text = :org_id";
-            $woParams[':org_id'] = $orgFilter;
-        }
-                if ($branchId !== '' && strtolower($branchId) !== 'all' && ctype_digit($branchId)) {
-            $evSql .= " AND ev.branch_id = :branch_id";
-            $evParams[':branch_id'] = (int)$branchId;
-        }
-        if ($category !== '' && strtolower($category) !== 'all') {
-            $evSql .= " AND LOWER(COALESCE(ev.event_type, '')) = LOWER(:category)";
-            $evParams[':category'] = $category;
-        }
-        if ($status !== '' && strtolower($status) !== 'all') {
-            $evSql .= " AND LOWER(COALESCE(ev.status, '')) = LOWER(:status)";
-            $evParams[':status'] = $status;
-        }
-        if ($q !== '') {
-            $evSql .= " AND (COALESCE(ev.title, '') ILIKE :q OR COALESCE(ev.description, '') ILIKE :q OR COALESCE(ev.location_detail, '') ILIKE :q OR COALESCE(b.name, '') ILIKE :q)";
-            $evParams[':q'] = '%' . $q . '%';
-        }
-        $evSql .= " ORDER BY due_at DESC NULLS LAST LIMIT 200";
-        $stEv = $pdo->prepare($evSql);
-        $stEv->execute($evParams);
-        $evRows = $stEv->fetchAll(PDO::FETCH_ASSOC) ?: [];
+            $evSql = "SELECT
+                        COALESCE(NULLIF(TRIM(ev.assigned_label), ''), 'CAL-' || ev.id::text) AS code,
+                        COALESCE(b.name, '') AS branch_name,
+                        COALESCE(NULLIF(TRIM(ev.event_type), ''), 'ปฏิทินส่วนกลาง') AS category,
+                        COALESCE(NULLIF(TRIM(ev.title), ''), COALESCE(NULLIF(TRIM(ev.description), ''), '')) AS title,
+                        COALESCE(NULLIF(TRIM(ev.priority), ''), 'normal') AS priority,
+                        COALESCE(NULLIF(TRIM(ev.status), ''), '') AS status,
+                        0 AS cost_amount,
+                        COALESCE(ev.starts_at, ev.ends_at, ev.created_at) AS due_at,
+                        ev.branch_id AS branch_id
+                    FROM central_calendar_events ev
+                    LEFT JOIN branches b ON b.id = ev.branch_id
+                    WHERE 1=1";
+            $evParams = [];
 
-        $rows = array_merge($woRows, $evRows);
-        usort($rows, static function (array $a, array $b): int {
-            $ta = strtotime((string)($a['due_at'] ?? '')) ?: 0;
-            $tb = strtotime((string)($b['due_at'] ?? '')) ?: 0;
-            return $tb <=> $ta;
-        });
-        if (count($rows) > 300) {
-            $rows = array_slice($rows, 0, 300);
+            if ($branchId !== '' && strtolower($branchId) !== 'all' && ctype_digit($branchId)) {
+                $evSql .= " AND ev.branch_id = :branch_id";
+                $evParams[':branch_id'] = (int)$branchId;
+            }
+            if ($category !== '' && strtolower($category) !== 'all') {
+                $evSql .= " AND LOWER(COALESCE(ev.event_type, '')) = LOWER(:category)";
+                $evParams[':category'] = $category;
+            }
+            if ($status !== '' && strtolower($status) !== 'all') {
+                $evSql .= " AND LOWER(COALESCE(ev.status, '')) = LOWER(:status)";
+                $evParams[':status'] = $status;
+            }
+            if ($q !== '') {
+                $evSql .= " AND (COALESCE(ev.title, '') ILIKE :q OR COALESCE(ev.description, '') ILIKE :q OR COALESCE(ev.location_detail, '') ILIKE :q OR COALESCE(b.name, '') ILIKE :q)";
+                $evParams[':q'] = '%' . $q . '%';
+            }
+            $evSql .= " ORDER BY due_at DESC NULLS LAST LIMIT 200";
+            $stEv = $pdo->prepare($evSql);
+            $stEv->execute($evParams);
+            $evRows = $stEv->fetchAll(PDO::FETCH_ASSOC) ?: [];
+
+            $rows = array_merge($woRows, $evRows);
+            usort($rows, static function (array $a, array $b): int {
+                $ta = strtotime((string)($a['due_at'] ?? '')) ?: 0;
+                $tb = strtotime((string)($b['due_at'] ?? '')) ?: 0;
+                return $tb <=> $ta;
+            });
+            if (count($rows) > 300) {
+                $rows = array_slice($rows, 0, 300);
+            }
         }
     } catch (Throwable $e) {
         $dbError = $e->getMessage();
