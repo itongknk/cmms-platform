@@ -166,11 +166,7 @@ function notify_work_order_to_line_groups(
         ];
     }
 
-    foreach ($results as $uid => $res) {
-        if (is_array($res) && empty($res['ok']) && empty($res['skipped'])) {
-            error_log('[COST_APPROVAL_REQ_PUSH_FAIL] ' . json_encode(['uid' => $uid, 'res' => $res], JSON_UNESCAPED_UNICODE));
-        }
-    }
+
     return $results;
 }
 
@@ -387,11 +383,7 @@ function notify_assignee_users_by_domain_branch(
         $results['_error'] = ['ok' => false, 'error' => $e->getMessage()];
     }
 
-    foreach ($results as $uid => $res) {
-        if (is_array($res) && empty($res['ok']) && empty($res['skipped'])) {
-            error_log('[COST_APPROVAL_REQ_PUSH_FAIL] ' . json_encode(['uid' => $uid, 'res' => $res], JSON_UNESCAPED_UNICODE));
-        }
-    }
+
     return $results;
 }
 
@@ -759,11 +751,7 @@ function notify_cost_approval_decided(string $orgId, array $woData, string $deci
             error_log('[COST_APPROVAL_DECIDED_PUSH_FAIL] ' . json_encode(['uid' => $uid, 'res' => $res], JSON_UNESCAPED_UNICODE));
         }
     }
-    foreach ($results as $uid => $res) {
-        if (is_array($res) && empty($res['ok']) && empty($res['skipped'])) {
-            error_log('[COST_APPROVAL_REQ_PUSH_FAIL] ' . json_encode(['uid' => $uid, 'res' => $res], JSON_UNESCAPED_UNICODE));
-        }
-    }
+
     return $results;
 }
 function notify_cost_approval_requested(string $orgId, array $woData, string $detailUrl, string $requesterName = ''): array {
@@ -821,10 +809,6 @@ function notify_cost_approval_requested(string $orgId, array $woData, string $de
             }
         }
     }
-    foreach ($results as $uid => $res) {
-        if (is_array($res) && empty($res['ok']) && empty($res['skipped'])) {
-            error_log('[COST_APPROVAL_REQ_PUSH_FAIL] ' . json_encode(['uid' => $uid, 'res' => $res], JSON_UNESCAPED_UNICODE));
-        }
-    }
+
     return $results;
 }

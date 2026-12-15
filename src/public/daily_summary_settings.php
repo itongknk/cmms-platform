@@ -33,7 +33,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $scopeType     = (string)($_POST['scope_type'] ?? 'all');
             $scopeValueRaw = trim((string)($_POST['scope_value'] ?? ''));
             $scopeValue    = ($scopeType === 'all' || $scopeValueRaw === '') ? null : $scopeValueRaw;
-            $highlightLin  = max(1, min(30, (int)($_POST['highlight_limit'] ?? 5)));
+            $highlightLimit = max(1, min(30, (int)($_POST['highlight_limit'] ?? 5)));
+            $orgId         = trim((string)($_SESSION['organization_id'] ?? $_SESSION['org_id'] ?? ''));
             $skipIfEmpty   = !empty($_POST['skip_if_empty']);
             $isEnabled     = !empty($_POST['is_enabled']);
 
@@ -72,7 +73,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     ':target_ref'      => $targetRef,
                     ':scope_type'      => $scopeType,
                     ':scope_value'     => $scopeValue,
-                    ':highlight_limit' => $highlightLin,
+                    ':highlight_limit' => $highlightLimit,
                     ':skip_if_empty'   => $skipIfEmpty ? 't' : 'f',
                     ':is_enabled'      => $isEnabled ? 't' : 'f',
                 ]);
@@ -95,7 +96,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     ':target_ref'      => $targetRef,
                     ':scope_type'      => $scopeType,
                     ':scope_value'     => $scopeValue,
-                    ':highlight_limit' => $highlightLin,
+                    ':highlight_limit' => $highlightLimit,
                     ':skip_if_empty'   => $skipIfEmpty ? 't' : 'f',
                     ':is_enabled'      => $isEnabled ? 't' : 'f',
                 ]);

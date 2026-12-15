@@ -97,6 +97,7 @@ scoped_wo AS (
         ON a.id = wo.asset_id
        AND a.deleted_at IS NULL
     WHERE wo.deleted_at IS NULL
+      AND (:org_id::text IS NULL OR :org_id::text = '' OR wo.organization_id::text = :org_id::text)
       AND (
           b.scope_type = 'all'
           OR (b.scope_type = 'service_domain' AND wo.service_domain = b.scope_value)
@@ -198,6 +199,8 @@ SQL;
     } else {
         $stmt->bindValue(':scope_value', $scopeValue, PDO::PARAM_STR);
     }
+    $orgVal = isset($schedule['organization_id']) && trim((string)$schedule['organization_id']) !== '' ? trim((string)$schedule['organization_id']) : null;
+    $stmt->bindValue(':org_id', $orgVal, $orgVal === null ? PDO::PARAM_NULL : PDO::PARAM_STR);
     $stmt->bindValue(':highlight_limit', $highlightLimit, PDO::PARAM_INT);
     $stmt->execute();
 
