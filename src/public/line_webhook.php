@@ -338,14 +338,21 @@ function send_line_reply_text(string $replyToken, string $accessToken, string $t
         return false;
     }
 
-    $payload = json_encode([
-        'replyToken' => $replyToken,
-        'messages' => [
+    $flexReply = function_exists('cmms_text_to_flex_message')
+        ? cmms_text_to_flex_message($text, mb_substr(preg_replace('/\s+/u', ' ', trim($text)), 0, 400, 'UTF-8'), '#0d6efd')
+        : null;
+    $replyMessages = is_array($flexReply)
+        ? [$flexReply]
+        : [
             [
                 'type' => 'text',
                 'text' => mb_substr($text, 0, 5000),
             ],
-        ],
+        ];
+
+    $payload = json_encode([
+        'replyToken' => $replyToken,
+        'messages' => $replyMessages,
     ], JSON_UNESCAPED_UNICODE);
 
     curl_setopt_array($ch, [

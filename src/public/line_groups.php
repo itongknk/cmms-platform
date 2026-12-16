@@ -76,10 +76,24 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 throw new RuntimeException('ไม่พบข้อมูลกลุ่ม LINE');
             }
 
-            $msg = "🔔 ทดสอบการแจ้งเตือนจาก Enterprise CMMS\nกลุ่ม: {$chRow['channel_name']}\nสายงาน: " . ($domainLabels[$chRow['service_domain']] ?? $chRow['service_domain']) . "\nเวลา: " . date('d/m/Y H:i:s');
-            $sendRes = line_push_message($orgId, (string) $chRow['line_target_id'], [
-                ['type' => 'text', 'text' => $msg],
-            ]);
+            $domainLabel = $domainLabels[$chRow['service_domain']] ?? $chRow['service_domain'];
+            $msg = "🔔 ทดสอบการแจ้งเตือนจาก Enterprise CMMS\nกลุ่ม: {$chRow['channel_name']}\nสายงาน: {$domainLabel}\nเวลา: " . date('d/m/Y H:i:s');
+            $traceId = function_exists('cmms_trace_id') ? cmms_trace_id() : ('trc_' . bin2hex(random_bytes(6)));
+
+            if (function_exists('cmms_send_flex_with_log')) {
+                $sendRes = cmms_send_flex_with_log($orgId, (string) $chRow['line_target_id'], $msg, [
+                    'trace_id'     => $traceId,
+                    'event_type'   => 'line_group_test_push',
+                    'entity_type'  => 'line_channels',
+                    'entity_id'    => $channelId,
+                    'target_type'  => 'group',
+                    'channel_name' => (string) ($chRow['channel_name'] ?? ''),
+                ], '#0d6efd');
+            } else {
+                $sendRes = line_push_message($orgId, (string) $chRow['line_target_id'], [
+                    ['type' => 'text', 'text' => $msg],
+                ]);
+            }
 
             if (!$sendRes['ok']) {
                 throw new RuntimeException('ส่งไม่สำเร็จ (HTTP ' . $sendRes['http'] . '): ' . ($sendRes['error'] ?: $sendRes['response']));

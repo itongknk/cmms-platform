@@ -254,33 +254,144 @@ function dsBuildMessage(array $schedule, array $metrics, string $appBaseUrl = ''
 function dsDispatchMessage(array $schedule, string $message): array
 {
     $targetRef = trim((string)($schedule['target_ref'] ?? ''));
-    if ($targetRef === '') {
-        return ['ok' => false, 'external_ref' => null, 'error' => 'target_ref is empty'];
-    }
+    $orgId = trim((string)($schedule['organization_id'] ?? ''));
+    $branchId = trim((string)($schedule['branch_id'] ?? ''));
+    $scheduleId = trim((string)($schedule['id'] ?? ''));
+    $targetType = trim((string)($schedule['target_type'] ?? 'group'));
+    $traceId = function_exists('cmms_trace_id')
+        ? cmms_trace_id()
+        : ('trc_' . bin2hex(random_bytes(8)));
 
     $notifyFile = __DIR__ . '/line_notify.php';
     if (file_exists($notifyFile)) {
         require_once $notifyFile;
     }
 
+    if ($targetRef === '') {
+        if (function_exists('cmms_log_line_dispatch')) {
+            cmms_log_line_dispatch([
+                'trace_id'        => $traceId,
+                'organization_id' => $orgId,
+                'branch_id'       => $branchId,
+                'event_type'      => 'daily_summary',
+                'entity_type'     => 'daily_summary_schedules',
+                'entity_id'       => $scheduleId,
+                'target_type'     => $targetType !== '' ? $targetType : 'group',
+                'line_target_id'  => '',
+                'message_type'    => 'flex',
+                'alt_text'        => mb_substr(preg_replace('/\s+/u', ' ', trim($message)), 0, 400, 'UTF-8'),
+                'http_status'     => 0,
+                'ok'              => false,
+                'skipped'         => false,
+                'error_message'   => 'target_ref is empty',
+            ]);
+        }
+        return ['ok' => false, 'external_ref' => null, 'error' => 'target_ref is empty'];
+    }
+
+    $altText = mb_substr(preg_replace('/\s+/u', ' ', trim($message)), 0, 400, 'UTF-8');
+    $flexMsg = function_exists('cmms_text_to_flex_message')
+        ? cmms_text_to_flex_message($message, $altText !== '' ? $altText : 'สรุปรายวันระบบ CMMS', '#0d6efd')
+        : null;
+
+    if (function_exists('line_push_message') && is_array($flexMsg)) {
+        $pushRes = line_push_message($orgId, $targetRef, [$flexMsg]);
+        $fallbackUsed = false;
+        $sentType = 'flex';
+
+        if (empty($pushRes['ok']) && trim($message) !== '') {
+            $fbRes = line_push_message($orgId, $targetRef, [
+                ['type' => 'text', 'text' => mb_substr($message, 0, 4900, 'UTF-8')],
+            ]);
+            if (!empty($fbRes['ok'])) {
+                $pushRes = $fbRes;
+                $fallbackUsed = true;
+                $sentType = 'text';
+            }
+        }
+
+        $reqId = '';
+        if (!empty($pushRes['response']) && is_string($pushRes['response'])) {
+            $decoded = json_decode($pushRes['response'], true);
+            if (is_array($decoded) && !empty($decoded['requestId'])) {
+                $reqId = (string)$decoded['requestId'];
+            }
+        }
+
+        if (function_exists('cmms_log_line_dispatch')) {
+            cmms_log_line_dispatch([
+                'trace_id'        => $traceId,
+                'organization_id' => $orgId,
+                'branch_id'       => $branchId,
+                'event_type'      => 'daily_summary',
+                'entity_type'     => 'daily_summary_schedules',
+                'entity_id'       => $scheduleId,
+                'target_type'     => $targetType !== '' ? $targetType : 'group',
+                'line_target_id'  => $targetRef,
+                'message_type'    => $sentType,
+                'fallback_used'   => $fallbackUsed,
+                'alt_text'        => $altText,
+                'payload'         => $flexMsg,
+                'http_status'     => (int)($pushRes['http'] ?? 0),
+                'ok'              => !empty($pushRes['ok']),
+                'skipped'         => !empty($pushRes['skipped']),
+                'external_ref'    => $reqId !== '' ? $reqId : null,
+                'response'        => $pushRes['response'] ?? null,
+                'error_message'   => (string)($pushRes['error'] ?? ''),
+            ]);
+        }
+
+        return [
+            'ok'           => !empty($pushRes['ok']),
+            'external_ref' => $reqId !== '' ? $reqId : null,
+            'error'        => (string)($pushRes['error'] ?? ''),
+        ];
+    }
+
     // รองรับการเรียกใช้งานฟังก์ชันส่งข้อความของโปรเจกต์หากมีอยู่แล้ว
     foreach (['sendLineGroupText', 'sendLineTextMessage', 'linePushText'] as $fn) {
         if (function_exists($fn)) {
             $res = $fn($targetRef, $message);
+            $ok = is_array($res) ? (bool)($res['ok'] ?? $res['success'] ?? false) : (bool)$res;
+            $extRef = is_array($res) ? (string)($res['message_id'] ?? $res['request_id'] ?? '') : '';
+            $errMsg = is_array($res) ? (string)($res['error'] ?? $res['message'] ?? '') : ($ok ? '' : 'Send returned false');
+            if (function_exists('cmms_log_line_dispatch')) {
+                cmms_log_line_dispatch([
+                    'trace_id'        => $traceId,
+                    'organization_id' => $orgId,
+                    'branch_id'       => $branchId,
+                    'event_type'      => 'daily_summary',
+                    'entity_type'     => 'daily_summary_schedules',
+                    'entity_id'       => $scheduleId,
+                    'target_type'     => $targetType !== '' ? $targetType : 'group',
+                    'line_target_id'  => $targetRef,
+                    'message_type'    => 'text',
+                    'fallback_used'   => true,
+                    'alt_text'        => $altText,
+                    'http_status'     => $ok ? 200 : 0,
+                    'ok'              => $ok,
+                    'skipped'         => false,
+                    'external_ref'    => $extRef !== '' ? $extRef : null,
+                    'error_message'   => $errMsg,
+                ]);
+            }
             if (is_array($res)) {
                 return [
-                    'ok'           => (bool)($res['ok'] ?? $res['success'] ?? false),
-                    'external_ref' => (string)($res['message_id'] ?? $res['request_id'] ?? ''),
-                    'error'        => (string)($res['error'] ?? $res['message'] ?? ''),
+                    'ok'           => $ok,
+                    'external_ref' => $extRef,
+                    'error'        => $errMsg,
                 ];
             }
-            return ['ok' => (bool)$res, 'external_ref' => null, 'error' => $res ? '' : 'Send returned false'];
+            return ['ok' => $ok, 'external_ref' => null, 'error' => $errMsg];
         }
     }
 
     // Fallback ส่งตรงผ่าน LINE Messaging API Push เมื่อมี LINE_CHANNEL_ACCESS_TOKEN
     $token = getenv('LINE_CHANNEL_ACCESS_TOKEN') ?: (defined('LINE_CHANNEL_ACCESS_TOKEN') ? LINE_CHANNEL_ACCESS_TOKEN : '');
     if ($token !== '') {
+        $messagesPayload = is_array($flexMsg)
+            ? [$flexMsg]
+            : [['type' => 'text', 'text' => mb_substr($message, 0, 4900, 'UTF-8')]];
         $ch = curl_init('https://api.line.me/v2/bot/message/push');
         curl_setopt_array($ch, [
             CURLOPT_POST           => true,
@@ -291,7 +402,7 @@ function dsDispatchMessage(array $schedule, string $message): array
             ],
             CURLOPT_POSTFIELDS     => json_encode([
                 'to'       => $targetRef,
-                'messages' => [['type' => 'text', 'text' => mb_substr($message, 0, 4900, 'UTF-8')]],
+                'messages' => $messagesPayload,
             ], JSON_UNESCAPED_UNICODE),
             CURLOPT_TIMEOUT        => 15,
         ]);
@@ -301,6 +412,25 @@ function dsDispatchMessage(array $schedule, string $message): array
         curl_close($ch);
 
         if ($curlErr !== '') {
+            if (function_exists('cmms_log_line_dispatch')) {
+                cmms_log_line_dispatch([
+                    'trace_id'        => $traceId,
+                    'organization_id' => $orgId,
+                    'branch_id'       => $branchId,
+                    'event_type'      => 'daily_summary',
+                    'entity_type'     => 'daily_summary_schedules',
+                    'entity_id'       => $scheduleId,
+                    'target_type'     => $targetType !== '' ? $targetType : 'group',
+                    'line_target_id'  => $targetRef,
+                    'message_type'    => is_array($flexMsg) ? 'flex' : 'text',
+                    'alt_text'        => $altText,
+                    'payload'         => is_array($flexMsg) ? $flexMsg : null,
+                    'http_status'     => $httpCode,
+                    'ok'              => false,
+                    'skipped'         => false,
+                    'error_message'   => 'cURL error: ' . $curlErr,
+                ]);
+            }
             return ['ok' => false, 'external_ref' => null, 'error' => 'cURL error: ' . $curlErr];
         }
         $reqId = '';
@@ -310,10 +440,52 @@ function dsDispatchMessage(array $schedule, string $message): array
                 $reqId = (string)$json['requestId'];
             }
         }
-        if ($httpCode >= 200 && $httpCode < 300) {
+        $ok = ($httpCode >= 200 && $httpCode < 300);
+        $errMsg = $ok ? '' : "LINE HTTP {$httpCode}: {$rawBody}";
+        if (function_exists('cmms_log_line_dispatch')) {
+            cmms_log_line_dispatch([
+                'trace_id'        => $traceId,
+                'organization_id' => $orgId,
+                'branch_id'       => $branchId,
+                'event_type'      => 'daily_summary',
+                'entity_type'     => 'daily_summary_schedules',
+                'entity_id'       => $scheduleId,
+                'target_type'     => $targetType !== '' ? $targetType : 'group',
+                'line_target_id'  => $targetRef,
+                'message_type'    => is_array($flexMsg) ? 'flex' : 'text',
+                'alt_text'        => $altText,
+                'payload'         => is_array($flexMsg) ? $flexMsg : null,
+                'http_status'     => $httpCode,
+                'ok'              => $ok,
+                'skipped'         => false,
+                'external_ref'    => $reqId !== '' ? $reqId : null,
+                'response'        => is_string($rawBody) ? $rawBody : null,
+                'error_message'   => $errMsg,
+            ]);
+        }
+        if ($ok) {
             return ['ok' => true, 'external_ref' => $reqId ?: null, 'error' => ''];
         }
-        return ['ok' => false, 'external_ref' => $reqId ?: null, 'error' => "LINE HTTP {$httpCode}: {$rawBody}"];
+        return ['ok' => false, 'external_ref' => $reqId ?: null, 'error' => $errMsg];
+    }
+
+    if (function_exists('cmms_log_line_dispatch')) {
+        cmms_log_line_dispatch([
+            'trace_id'        => $traceId,
+            'organization_id' => $orgId,
+            'branch_id'       => $branchId,
+            'event_type'      => 'daily_summary',
+            'entity_type'     => 'daily_summary_schedules',
+            'entity_id'       => $scheduleId,
+            'target_type'     => $targetType !== '' ? $targetType : 'group',
+            'line_target_id'  => $targetRef,
+            'message_type'    => is_array($flexMsg) ? 'flex' : 'text',
+            'alt_text'        => $altText,
+            'http_status'     => 0,
+            'ok'              => false,
+            'skipped'         => false,
+            'error_message'   => 'No LINE sender function or LINE_CHANNEL_ACCESS_TOKEN configured',
+        ]);
     }
 
     return [
@@ -322,7 +494,6 @@ function dsDispatchMessage(array $schedule, string $message): array
         'error'        => 'No LINE sender function or LINE_CHANNEL_ACCESS_TOKEN configured',
     ];
 }
-
 function dsRunSchedule(
     PDO $pdo,
     array $schedule,

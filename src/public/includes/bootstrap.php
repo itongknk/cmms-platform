@@ -219,6 +219,31 @@ function can_access_branch(string $branchId): bool
     return in_array($branchId, $u['branch_ids'] ?? [], true);
 }
 
+function cmms_trace_id(?string $setTraceId = null): string
+{
+    static $current = null;
+    if ($setTraceId !== null && trim($setTraceId) !== '') {
+        $current = substr(preg_replace('/[^A-Za-z0-9._-]/', '', trim($setTraceId)), 0, 64);
+        return $current;
+    }
+    if ($current !== null && $current !== '') {
+        return $current;
+    }
+    $hdr = trim((string) ($_SERVER['HTTP_X_TRACE_ID'] ?? $_SERVER['HTTP_X_REQUEST_ID'] ?? ''));
+    if ($hdr !== '') {
+        $current = substr(preg_replace('/[^A-Za-z0-9._-]/', '', $hdr), 0, 64);
+        if ($current !== '') {
+            return $current;
+        }
+    }
+    try {
+        $current = 'trc_' . bin2hex(random_bytes(8));
+    } catch (Throwable $e) {
+        $current = 'trc_' . uniqid('', true);
+    }
+    return $current;
+}
+
 function write_audit(
     ?string $orgId,
     ?string $branchId,
@@ -248,7 +273,7 @@ function write_audit(
         'entity_type' => $entityType,
         'entity_id' => $entityId ?: null,
         'old_val' => $oldValues ? json_encode($oldValues, JSON_UNESCAPED_UNICODE) : null,
-        'new_val' => $newValues ? json_encode($newValues, JSON_UNESCAPED_UNICODE) : null,
+        'new_val' => json_encode(array_merge(['trace_id' => cmms_trace_id()], $newValues), JSON_UNESCAPED_UNICODE),
         'ip' => filter_var($ip, FILTER_VALIDATE_IP) ? $ip : null,
         'ua' => $ua,
     ]);

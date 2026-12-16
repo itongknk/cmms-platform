@@ -808,3 +808,285 @@ function notify_cost_approval_requested(string $orgId, array $woData, string $de
 
     return $results;
 }
+
+function cmms_text_to_flex_message(string $textMessage, string $altText = '', string $accentColor = '#0d6efd', string $actionLabel = '', string $actionUrl = ''): array
+{
+    $clean = trim($textMessage);
+    $lines = $clean !== '' ? preg_split('/\R/u', $clean) : [];
+    $lines = is_array($lines) ? array_values(array_filter(array_map('trim', $lines), static fn(string $l): bool => $l !== '')) : [];
+
+    $title = $lines[0] ?? 'แจ้งเตือนระบบ CMMS';
+    $subtitle = $lines[1] ?? '';
+    $rows = [];
+    for ($i = 2; $i < count($lines); $i++) {
+        $line = $lines[$i];
+        if (preg_match('/^([^:：]{1,35})[:：]\s*(.+)$/u', $line, $m)) {
+            $rows[] = [trim($m[1]), trim($m[2])];
+        } else {
+            $rows[] = ['รายละเอียด', $line];
+        }
+    }
+
+    $bubble = cmms_build_alert_flex_bubble($title, $subtitle, $rows, $accentColor, $actionLabel, $actionUrl);
+    $resolvedAlt = trim($altText) !== '' ? trim($altText) : mb_substr(preg_replace('/\s+/u', ' ', $clean !== '' ? $clean : $title), 0, 400, 'UTF-8');
+
+    return [
+        'type'     => 'flex',
+        'altText'  => $resolvedAlt !== '' ? $resolvedAlt : 'แจ้งเตือนระบบ CMMS',
+        'contents' => $bubble,
+    ];
+}
+
+function cmms_send_flex_with_log(
+    string $orgId,
+    string $to,
+    string $textMessage,
+    array $logMeta = [],
+    string $accentColor = '#0d6efd',
+    string $actionLabel = '',
+    string $actionUrl = ''
+): array {
+    $flexMsg = cmms_text_to_flex_message($textMessage, (string) ($logMeta['alt_text'] ?? ''), $accentColor, $actionLabel, $actionUrl);
+    $res = line_push_message($orgId, $to, [$flexMsg]);
+    $fallbackUsed = false;
+
+    if (empty($res['ok']) && trim($textMessage) !== '') {
+        $fbRes = line_push_message($orgId, $to, [
+            ['type' => 'text', 'text' => mb_substr($textMessage, 0, 4900, 'UTF-8')],
+        ]);
+        if (!empty($fbRes['ok'])) {
+            $res = $fbRes;
+            $fallbackUsed = true;
+        }
+    }
+
+    cmms_log_line_dispatch(array_merge([
+        'organization_id' => $orgId,
+        'line_target_id'  => $to,
+        'message_type'    => $fallbackUsed ? 'text' : 'flex',
+        'fallback_used'   => $fallbackUsed,
+        'alt_text'        => $flexMsg['altText'],
+        'payload'         => $flexMsg,
+        'http_status'     => (int) ($res['http'] ?? 0),
+        'ok'              => !empty($res['ok']),
+        'skipped'         => !empty($res['skipped']),
+        'response'        => $res['response'] ?? null,
+        'error_message'   => $res['error'] ?? '',
+    ], $logMeta));
+
+    return $res;
+}
+
+function cmms_log_line_dispatch(array $entry): void
+{
+    try {
+        $traceId = function_exists('cmms_trace_id') ? cmms_trace_id($entry['trace_id'] ?? null) : (string) ($entry['trace_id'] ?? ('trc_' . bin2hex(random_bytes(6))));
+        $orgId = trim((string) ($entry['organization_id'] ?? ''));
+        $branchId = trim((string) ($entry['branch_id'] ?? ''));
+        $eventType = trim((string) ($entry['event_type'] ?? 'line_dispatch'));
+        $entityType = trim((string) ($entry['entity_type'] ?? ''));
+        $entityId = trim((string) ($entry['entity_id'] ?? ''));
+        $targetType = trim((string) ($entry['target_type'] ?? 'group'));
+        $lineTargetId = trim((string) ($entry['line_target_id'] ?? ''));
+        $channelName = trim((string) ($entry['channel_name'] ?? ''));
+        $messageType = trim((string) ($entry['message_type'] ?? 'flex'));
+        $fallbackUsed = !empty($entry['fallback_used']);
+        $altText = (string) ($entry['alt_text'] ?? '');
+        $httpStatus = (int) ($entry['http_status'] ?? 0);
+        $ok = !empty($entry['ok']);
+        $skipped = !empty($entry['skipped']);
+        $externalRef = trim((string) ($entry['external_ref'] ?? ''));
+        $errorMessage = trim((string) ($entry['error_message'] ?? ''));
+
+        $payloadJson = null;
+        if (isset($entry['payload']) && is_array($entry['payload'])) {
+            $rawJson = json_encode($entry['payload'], JSON_UNESCAPED_UNICODE);
+            if (is_string($rawJson) && strlen($rawJson) <= 262144) {
+                $payloadJson = $rawJson;
+            }
+        } elseif (isset($entry['payload_json']) && is_string($entry['payload_json']) && $entry['payload_json'] !== '') {
+            $payloadJson = $entry['payload_json'];
+        }
+
+        if ($externalRef === '' && isset($entry['response']) && is_string($entry['response']) && $entry['response'] !== '') {
+            $decoded = json_decode($entry['response'], true);
+            if (is_array($decoded) && !empty($decoded['requestId'])) {
+                $externalRef = substr((string) $decoded['requestId'], 0, 160);
+            }
+        }
+        if ($errorMessage === '' && isset($entry['response']) && is_string($entry['response']) && !$ok && !$skipped && $entry['response'] !== '') {
+            $errorMessage = substr("HTTP {$httpStatus}: " . $entry['response'], 0, 1000);
+        }
+
+        db()->prepare(
+            'INSERT INTO line_dispatch_logs (
+                trace_id, organization_id, branch_id, event_type, entity_type, entity_id,
+                target_type, line_target_id, channel_name, message_type, fallback_used,
+                alt_text, payload_json, http_status, ok, skipped, external_ref, error_message
+            ) VALUES (
+                :trace_id, :org_id, :branch_id, :event_type, :entity_type, :entity_id,
+                :target_type, :line_target_id, :channel_name, :message_type, :fallback_used,
+                :alt_text, :payload_json::jsonb, :http_status, :ok, :skipped, :external_ref, :error_message
+            )'
+        )->execute([
+            ':trace_id'       => substr($traceId, 0, 64),
+            ':org_id'         => $orgId !== '' ? $orgId : null,
+            ':branch_id'      => $branchId !== '' ? $branchId : null,
+            ':event_type'     => substr($eventType !== '' ? $eventType : 'line_dispatch', 0, 60),
+            ':entity_type'    => $entityType !== '' ? substr($entityType, 0, 60) : null,
+            ':entity_id'      => $entityId !== '' ? substr($entityId, 0, 100) : null,
+            ':target_type'    => substr($targetType !== '' ? $targetType : 'group', 0, 20),
+            ':line_target_id' => $lineTargetId !== '' ? substr($lineTargetId, 0, 120) : null,
+            ':channel_name'   => $channelName !== '' ? substr($channelName, 0, 150) : null,
+            ':message_type'   => substr($messageType !== '' ? $messageType : 'flex', 0, 20),
+            ':fallback_used'  => $fallbackUsed ? 't' : 'f',
+            ':alt_text'       => $altText !== '' ? mb_substr($altText, 0, 1000, 'UTF-8') : null,
+            ':payload_json'   => $payloadJson,
+            ':http_status'    => $httpStatus,
+            ':ok'             => $ok ? 't' : 'f',
+            ':skipped'        => $skipped ? 't' : 'f',
+            ':external_ref'   => $externalRef !== '' ? $externalRef : null,
+            ':error_message'  => $errorMessage !== '' ? mb_substr($errorMessage, 0, 2000, 'UTF-8') : null,
+        ]);
+    } catch (Throwable $e) {
+        error_log('cmms_log_line_dispatch error: ' . $e->getMessage());
+    }
+}
+
+function cmms_build_alert_flex_bubble(
+    string $headerTitle,
+    string $subtitle,
+    array $rows = [],
+    string $accentColor = '#0d6efd',
+    string $actionLabel = '',
+    string $actionUrl = ''
+): array {
+    $body = [
+        [
+            'type'   => 'text',
+            'text'   => mb_substr(trim($headerTitle) !== '' ? trim($headerTitle) : 'แจ้งเตือนระบบ CMMS', 0, 120, 'UTF-8'),
+            'weight' => 'bold',
+            'size'   => 'md',
+            'color'  => $accentColor,
+            'wrap'   => true,
+        ],
+    ];
+
+    if (trim($subtitle) !== '') {
+        $body[] = [
+            'type'   => 'text',
+            'text'   => mb_substr(trim($subtitle), 0, 300, 'UTF-8'),
+            'weight' => 'bold',
+            'size'   => 'sm',
+            'color'  => '#111827',
+            'wrap'   => true,
+            'margin' => 'xs',
+        ];
+    }
+
+    if ($rows) {
+        $body[] = [
+            'type'   => 'separator',
+            'margin' => 'md',
+        ];
+        foreach ($rows as $pair) {
+            $k = trim((string) ($pair[0] ?? ''));
+            $v = trim((string) ($pair[1] ?? ''));
+            if ($k === '' && $v === '') {
+                continue;
+            }
+            $body[] = [
+                'type'     => 'box',
+                'layout'   => 'baseline',
+                'margin'   => 'sm',
+                'spacing'  => 'sm',
+                'contents' => [
+                    [
+                        'type'  => 'text',
+                        'text'  => mb_substr($k !== '' ? $k : '-', 0, 40, 'UTF-8'),
+                        'color' => '#6b7280',
+                        'size'  => 'xs',
+                        'flex'  => 4,
+                        'wrap'  => true,
+                    ],
+                    [
+                        'type'  => 'text',
+                        'text'  => mb_substr($v !== '' ? $v : '-', 0, 240, 'UTF-8'),
+                        'color' => '#1f2937',
+                        'size'  => 'xs',
+                        'flex'  => 7,
+                        'wrap'  => true,
+                    ],
+                ],
+            ];
+        }
+    }
+
+    $bubble = [
+        'type' => 'bubble',
+        'body' => [
+            'type'     => 'box',
+            'layout'   => 'vertical',
+            'contents' => $body,
+        ],
+    ];
+
+    if ($actionLabel !== '' && $actionUrl !== '' && preg_match('#^https?://#i', $actionUrl)) {
+        $bubble['footer'] = [
+            'type'     => 'box',
+            'layout'   => 'vertical',
+            'contents' => [
+                [
+                    'type'   => 'button',
+                    'style'  => 'primary',
+                    'height' => 'sm',
+                    'action' => [
+                        'type'  => 'uri',
+                        'label' => mb_substr(trim($actionLabel), 0, 40, 'UTF-8'),
+                        'uri'   => trim($actionUrl),
+                    ],
+                ],
+            ],
+        ];
+    }
+
+    return $bubble;
+}
+
+function cmms_build_wo_created_flex(array $woData): array
+{
+    $woNo     = trim((string) ($woData['wo_number'] ?? '-'));
+    $title    = trim((string) ($woData['title'] ?? '-'));
+    $branch   = trim((string) ($woData['branch_name'] ?? '-'));
+    $domain   = trim((string) ($woData['service_domain'] ?? '-'));
+    $priority = trim((string) ($woData['priority'] ?? 'normal'));
+    $asset    = trim((string) ($woData['asset_label'] ?? ''));
+    $location = trim((string) ($woData['location_info'] ?? ''));
+    $actor    = trim((string) ($woData['actor_name'] ?? ''));
+    $url      = trim((string) ($woData['detail_url'] ?? ''));
+
+    $rows = [
+        ['เลขที่ใบงาน', $woNo !== '' ? $woNo : '-'],
+        ['สาขา/สายงาน', trim($branch . ' (' . $domain . ')')],
+        ['ความเร่งด่วน', $priority !== '' ? $priority : 'normal'],
+    ];
+    if ($asset !== '') {
+        $rows[] = ['ทรัพย์สิน', $asset];
+    }
+    if ($location !== '') {
+        $rows[] = ['จุดที่ตั้ง', $location];
+    }
+    if ($actor !== '') {
+        $rows[] = ['ผู้แจ้ง', $actor];
+    }
+    $rows[] = ['สถานะ', 'รอดำเนินการ (Submitted)'];
+
+    return cmms_build_alert_flex_bubble(
+        'รับเรื่องแจ้งซ่อมใหม่',
+        $title !== '' ? $title : '-',
+        $rows,
+        '#0d6efd',
+        'เปิดดูใบงาน',
+        $url
+    );
+}
