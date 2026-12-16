@@ -474,6 +474,8 @@ try {
 }
 
 $totalCount = count($events);
+$woEventCount = 0;
+$centralEventCount = 0;
 $overdueCount = 0;
 $urgentCount = 0;
 $activeCount = 0;
@@ -481,6 +483,13 @@ $doneCount = 0;
 $eventsByDay = [];
 
 foreach ($events as $ev) {
+    $srcType = (string) ($ev['source_type'] ?? '');
+    if ($srcType === 'work_order') {
+        $woEventCount++;
+    } elseif ($srcType === 'central_event') {
+        $centralEventCount++;
+    }
+
     $st = strtolower((string) ($ev['status'] ?? ''));
     $prio = strtolower((string) ($ev['priority'] ?? ''));
     $isClosedOrCancelled = in_array($st, ['completed', 'closed', 'cancelled'], true);
@@ -640,6 +649,7 @@ function badgeClassByStatus(string $st): string {
       <div class="card border-0 shadow-sm"><div class="card-body py-2">
         <div class="small text-muted">รายการทั้งหมด</div>
         <div class="fs-4 fw-bold"><?= $totalCount ?></div>
+        <div class="small text-muted">ใบแจ้งซ่อม <?= $woEventCount ?> · งานส่วนกลาง <?= $centralEventCount ?></div>
       </div></div>
     </div>
     <div class="col-6 col-md">
