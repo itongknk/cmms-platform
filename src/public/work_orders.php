@@ -2161,7 +2161,7 @@ if ($isExecutiveView):
 
     foreach ($execWoRowLoopList = $workOrders as $execWoRow) {
         $rowCost = 0.0;
-        foreach (['total_cost', 'actual_cost', 'repair_cost', 'estimated_cost', 'cost'] as $__cCol) {
+        foreach (['actual_cost', 'estimated_cost'] as $__cCol) {
             if (isset($execWoRow[$__cCol]) && is_numeric($execWoRow[$__cCol])) {
                 $rowCost = round((float) $execWoRow[$__cCol], 2);
                 break;
