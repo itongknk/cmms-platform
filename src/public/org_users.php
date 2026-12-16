@@ -12,7 +12,25 @@ if (!can('org.manage') && !can('identity.manage')) {
 }
 
 $user = current_user();
-$orgId = (string) ($user['organization_id'] ?? '');
+$sessionOrgId = trim((string) ($user['organization_id'] ?? ''));
+$isCurrentPlatformAdmin = !empty($user['is_platform_admin']);
+$orgId = $sessionOrgId;
+
+if ($isCurrentPlatformAdmin) {
+    $reqOrg = trim((string) ($_POST['target_org_id'] ?? $_GET['org_id'] ?? ''));
+    if ($reqOrg !== '' && preg_match('/^[0-9a-fA-F-]{36}$/', $reqOrg)) {
+        try {
+            $chkOrg = db()->prepare('SELECT id FROM organizations WHERE id = :id LIMIT 1');
+            $chkOrg->execute([':id' => $reqOrg]);
+            $foundOrg = $chkOrg->fetchColumn();
+            if (is_string($foundOrg) && $foundOrg !== '') {
+                $orgId = $foundOrg;
+            }
+        } catch (Throwable $e) {
+            // ????? $sessionOrgId ???????????????????
+        }
+    }
+}
 
 $flash = null;
 if (!empty($_SESSION['org_users_flash']) && is_array($_SESSION['org_users_flash'])) {
@@ -27,9 +45,15 @@ function redirect_org_users(string $type, string $msg): never
     header('Location: /org_users.php' . ($qs !== '' ? '?' . $qs : ''), true, 303);
     exit;
 }
-function cmms_org_users_filter_query(array $overrides = []): string {
+
+function cmms_org_users_filter_query(array $overrides = []): string
+{
+    global $isCurrentPlatformAdmin, $orgId;
     $keys = ['q', 'role', 'status', 'line'];
     $params = [];
+    if (!empty($isCurrentPlatformAdmin) && is_string($orgId) && $orgId !== '') {
+        $params['org_id'] = $orgId;
+    }
     foreach ($keys as $k) {
         $val = array_key_exists($k, $overrides) ? (string)$overrides[$k] : (string)($_GET[$k] ?? '');
         $val = trim($val);
@@ -579,7 +603,8 @@ if ($filterLine === 'linked') {
 $whereSql = implode(' AND ', $whereParts);
 
 $usersStmt = $pdo->prepare(
-    "SELECT u.id, u.username, u.status, u.line_user_id,
+    "SELECT u.id, u.organization_id, u.username, u.status, u.line_user_id,
+              COALESCE(u.is_platform_admin, FALSE) AS is_platform_admin,
             COALESCE(u.line_notify_enabled, TRUE) AS line_notify_enabled,
             e.employee_code, e.full_name, e.branch_id AS emp_branch_id,
             COALESCE(MAX(CASE WHEN ubs.scope_type = 'branch' THEN ubs.branch_id::text END), e.branch_id::text) AS primary_branch_id,
@@ -600,9 +625,9 @@ $usersStmt = $pdo->prepare(
      LEFT JOIN employees e ON e.id = u.employee_id AND e.deleted_at IS NULL
      LEFT JOIN user_roles ur ON ur.user_id = u.id
      LEFT JOIN roles r ON r.id = ur.role_id
-     LEFT JOIN user_branch_scopes ubs ON ubs.user_id = u.id
+     LEFT JOIN user_branch_scopes ubs ON ubs.user_id = u.id AND ubs.organization_id = u.organization_id
      WHERE {$whereSql}
-     GROUP BY u.id, u.username, u.status, u.line_user_id, u.line_notify_enabled, u.created_at,
+     GROUP BY u.id, u.organization_id, u.username, u.status, u.line_user_id, u.is_platform_admin, u.line_notify_enabled, u.created_at,
               e.employee_code, e.full_name, e.branch_id
      ORDER BY u.created_at DESC"
 );
@@ -658,6 +683,19 @@ function cmms_user_line_notify_is_enabled(array $uRow): bool {
   <?php require __DIR__ . '/includes/nav.php'; ?>
 
   <main class="container-fluid px-3 px-md-4 pb-5">
+<?php /* ORG_NOTIFICATIONS_LINK_START */ ?>
+<?php
+$notifUrl = '/org_notifications.php';
+if (!empty($isCurrentPlatformAdmin) && is_string($orgId) && $orgId !== '') {
+    $notifUrl .= '?org_id=' . rawurlencode($orgId);
+}
+?>
+    <div class="d-flex justify-content-end mb-3 pt-2">
+      <a href="<?= h($notifUrl) ?>" class="btn btn-sm btn-outline-success">
+        <i class="fa-solid fa-bell me-1"></i> ??????????????????????????? LINE
+      </a>
+    </div>
+<?php /* ORG_NOTIFICATIONS_LINK_END */ ?>
     <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
       <div>
         <h4 class="fw-bold mb-0"><i class="fa-solid fa-building-user me-2 text-primary"></i>จัดการสาขาและผู้ใช้งาน</h4>
@@ -920,6 +958,8 @@ function cmms_user_line_notify_is_enabled(array $uRow): bool {
                         data-branchid="<?= h((string) ($uRow['primary_branch_id'] ?? '')) ?>
 "
                         data-lineuid="<?= h((string) ($uRow['line_user_id'] ?? '')) ?>"
+                        data-orgid="<?= h((string) ($uRow['organization_id'] ?? '')) ?>"
+                        data-isplatformadmin="<?= !empty($uRow['is_platform_admin']) ? '1' : '0' ?>"
                         onclick="openEditUserModal(this)"
                       >
                         <i class="fa-solid fa-pen-to-square me-1"></i> แก้ไข
@@ -1011,6 +1051,8 @@ function cmms_user_line_notify_is_enabled(array $uRow): bool {
                           data-scopemode="<?= h((string) ($uRow['scope_mode'] ?? 'branch')) ?>"
                           data-branchid="<?= h((string) ($uRow['primary_branch_id'] ?? '')) ?>"
                           data-lineuid="<?= h((string) ($uRow['line_user_id'] ?? '')) ?>"
+                        data-orgid="<?= h((string) ($uRow['organization_id'] ?? '')) ?>"
+                        data-isplatformadmin="<?= !empty($uRow['is_platform_admin']) ? '1' : '0' ?>"
                           onclick="openEditUserModal(this)"
                         >
                           <i class="fa-solid fa-pen-to-square me-1"></i> แก้ไข
@@ -1096,6 +1138,31 @@ function cmms_user_line_notify_is_enabled(array $uRow): bool {
                   <input type="text" name="line_user_id" id="editLineUid" class="form-control" placeholder="Uxxxxxxxx...">
                 </div>
               </div>
+                <div class="col-12 mt-3">
+                  <div class="border rounded-3 p-3 bg-light-subtle">
+                    <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-2">
+                      <span class="fw-semibold text-primary">
+                        <i class="fa-solid fa-layer-group me-1"></i> อีกส่วน: สิทธิ์ระดับแพลตฟอร์ม &amp; ขอบเขต Sub-data
+                      </span>
+                      <span class="badge bg-secondary-subtle text-dark border" id="editSubdataOrgBadge">Sub-data / องค์กร</span>
+                    </div>
+                    <div class="small text-muted mb-2">
+                      แยกขอบเขตชัดเจน: Super Admin คุมภาพรวมแพลตฟอร์มและเปิด Sub-data ส่วน Admin Sub-data, ช่าง และผู้ใช้ทั่วไป/Sub-data อยู่ภายใต้ Sub-data และขอบเขตสาขาที่กำหนด
+                    </div>
+                    <?php if (!empty($isCurrentPlatformAdmin)): ?>
+                      <div class="form-check form-switch">
+                        <input class="form-check-input" type="checkbox" role="switch" id="editIsPlatformAdmin" name="is_platform_admin" value="1">
+                        <label class="form-check-label fw-semibold" for="editIsPlatformAdmin">
+                          Super Admin แพลตฟอร์ม (is_platform_admin) — อนุมัติเปิด Sub-data และดูภาพรวมระบบ
+                        </label>
+                      </div>
+                    <?php else: ?>
+                      <div class="small text-secondary">
+                        สิทธิ์ระดับแพลตฟอร์ม (<code>is_platform_admin</code>) จัดการได้เฉพาะผู้ดูแลระดับแพลตฟอร์ม
+                      </div>
+                    <?php endif; ?>
+                  </div>
+                </div>
             </div>
             <div class="modal-footer bg-light">
               <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">ยกเลิก</button>

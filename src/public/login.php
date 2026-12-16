@@ -233,7 +233,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 <div class="small">กรุณายืนยัน Username และ Password เพื่อผูกบัญชีในครั้งแรก</div>
                 <div class="d-flex justify-content-between align-items-center mt-1">
                                     <a href="/login.php?cancel_bind=1" class="small text-decoration-none">ยกเลิกการผูกบัญชี LINE</a>
-                                    <a href="/register_line.php" class="small fw-semibold text-success text-decoration-none">สมัครบัญชีใหม่ด้วย LINE</a>
+                                    <div class="d-flex flex-column align-items-end gap-1"><a href="/register_line.php" class="small fw-semibold text-success text-decoration-none">สมัครเข้าหน่วยเดิม (แจ้งซ่อม)</a><a href="/register_org.php" class="small fw-semibold text-primary text-decoration-none">สมัครเปิดหน่วยงานใหม่ (Sub-data)</a></div>
                                 </div>
             </div>
         <?php endif; ?>

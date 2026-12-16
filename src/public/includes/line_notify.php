@@ -3,9 +3,13 @@ declare(strict_types=1);
 
 function line_push_message(string $orgId, string $to, array $messages): array
 {
-    $token = trim(get_setting($orgId, 'line_channel_access_token', env_val('LINE_CHANNEL_ACCESS_TOKEN', '')));
+    $cleanOrgId = trim($orgId);
+    if ($cleanOrgId === '') {
+        return ['ok' => false, 'http' => 0, 'error' => 'ไม่ระบุรหัสองค์กร (organization_id)'];
+    }
+    $token = trim(get_setting($cleanOrgId, 'line_channel_access_token', ''));
     if ($token === '') {
-        return ['ok' => false, 'http' => 0, 'error' => 'ยังไม่ได้ตั้งค่า LINE Channel Access Token'];
+        return ['ok' => false, 'http' => 0, 'error' => 'ยังไม่ได้ตั้งค่า LINE Channel Access Token สำหรับหน่วยนี้'];
     }
     if (trim($to) === '' || !$messages) {
         return ['ok' => false, 'http' => 0, 'error' => 'ไม่มีปลายทางหรือข้อความที่จะส่ง'];
@@ -334,7 +338,7 @@ function notify_assignee_users_by_domain_branch(
                 FROM users u
                 LEFT JOIN user_roles ur ON ur.user_id = u.id
                 LEFT JOIN roles r ON r.id = ur.role_id
-                LEFT JOIN user_branch_scopes ubs ON ubs.user_id = u.id
+                LEFT JOIN user_branch_scopes ubs ON ubs.user_id = u.id AND ubs.organization_id = u.organization_id
                 WHERE u.organization_id = :org_id
                   AND u.deleted_at IS NULL
                   AND COALESCE(LOWER(u.status), 'active') = 'active'
@@ -360,7 +364,7 @@ function notify_assignee_users_by_domain_branch(
         ];
 
         if ($bId !== null) {
-            $sql .= " AND (ubs.branch_id = :branch_id OR ubs.branch_id IS NULL)";
+            $sql .= " AND (ubs.scope_type = 'all' OR ubs.branch_id = :branch_id)";
             $params[':branch_id'] = $bId;
         }
 
