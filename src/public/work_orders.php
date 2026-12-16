@@ -2146,6 +2146,62 @@ foreach ($workOrders as $rowItem) {
         </form>
       </div>
 
+      <script id="wo-mobile-domain-focus">
+(function () {
+  function isMobileView() {
+    return window.innerWidth < 992;
+  }
+
+  function showListAndScroll(smooth) {
+    if (!isMobileView()) return;
+    if (typeof window.woSwitchMobileSection === 'function') {
+      window.woSwitchMobileSection('list');
+    }
+    var target =
+      document.getElementById('WO_STATUS_TRACK_START') ||
+      document.querySelector('[data-wo-section="list"],#workOrderListCard,#workOrderListSection,.wo-list-section') ||
+      document.querySelector('table');
+    if (target) {
+      var topbarOffset = 68;
+      var y = target.getBoundingClientRect().top + window.scrollY - topbarOffset;
+      window.scrollTo({
+        top: Math.max(0, y),
+        behavior: smooth ? 'smooth' : 'auto'
+      });
+    }
+  }
+
+  document.addEventListener('DOMContentLoaded', function () {
+    var params = new URLSearchParams(window.location.search);
+    var hasFilter = ['service_domain', 'status', 'branch_id', 'priority', 'q', 'date_from', 'date_to'].some(function (k) {
+      var v = params.get(k);
+      return v !== null && v.trim() !== '';
+    });
+
+    if (hasFilter && isMobileView()) {
+      setTimeout(function () {
+        showListAndScroll(false);
+      }, 80);
+    }
+
+    var domainSelect = document.querySelector('form[method="get"] select[name="service_domain"]');
+    if (domainSelect) {
+      domainSelect.addEventListener('change', function () {
+        if (!isMobileView()) return;
+        if (typeof window.woSwitchMobileSection === 'function') {
+          window.woSwitchMobileSection('list');
+        }
+        var form = domainSelect.closest('form');
+        if (form) {
+          form.submit();
+        } else {
+          showListAndScroll(true);
+        }
+      });
+    }
+  });
+})();
+</script>
       <!-- WO_EXEC_SUMMARY_START -->
 <?php
 $execRoleCodes = ['executive', 'exec', 'director', 'ceo', 'gm', 'general_manager', 'vp', 'central_maint_mgr', 'regional_manager', 'branch_manager', 'department_head', 'system_admin'];
