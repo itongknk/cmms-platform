@@ -182,7 +182,8 @@ function cmms_approve_tenant_request(int $requestId, ?string $reviewedByUserId =
             ];
             $tplStmt = $db->prepare(
                 "INSERT INTO public.issue_templates (category_id, title, default_priority, sort_order, is_active)
-                 VALUES (:category_id, :title, 'normal', :sort_order, TRUE)"
+                 VALUES (:category_id, :title, 'normal', :sort_order, TRUE)
+                 ON CONFLICT (category_id, title) DO NOTHING"
             );
             foreach ($starterTitles as $idx => $title) {
                 $tplStmt->execute([
@@ -190,7 +191,9 @@ function cmms_approve_tenant_request(int $requestId, ?string $reviewedByUserId =
                     ':title'       => $title,
                     ':sort_order'  => ($idx + 1) * 10,
                 ]);
-                $seededTemplates++;
+                if ($tplStmt->rowCount() > 0) {
+                    $seededTemplates++;
+                }
             }
         }
 
