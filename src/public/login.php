@@ -110,14 +110,52 @@ if (isset($_GET['cancel_bind'])) {
 if (isset($_GET['action']) && $_GET['action'] === 'line_login') {
     try {
         $orgStmt = db()->query('SELECT id FROM organizations WHERE deleted_at IS NULL ORDER BY created_at ASC LIMIT 1');
-        $defaultOrgId = (string) ($orgStmt->fetchColumn() ?: '');
-        $lineLoginChannelId = get_setting($defaultOrgId, 'line_login_channel_id', env_val('LINE_LOGIN_CHANNEL_ID', ''));
+        $defaultOrgId = (string) ($orgStmt ? ($orgStmt->fetchColumn() ?: '') : '');
+
+        $requestedOrgId   = trim((string) ($_GET['org_id'] ?? ''));
+        $requestedOrgCode = strtoupper(trim((string) ($_GET['org_code'] ?? '')));
+        $targetOrgId      = $defaultOrgId;
+
+        if ($requestedOrgId !== '') {
+            $stmtOrg = db()->prepare(
+                "SELECT id FROM organizations
+                 WHERE id::text = :oid
+                   AND deleted_at IS NULL
+                   AND COALESCE(status, 'active') = 'active'
+                 LIMIT 1"
+            );
+            $stmtOrg->execute(['oid' => $requestedOrgId]);
+            $foundOrgId = (string) ($stmtOrg->fetchColumn() ?: '');
+            if ($foundOrgId !== '') {
+                $targetOrgId = $foundOrgId;
+            }
+        } elseif ($requestedOrgCode !== '') {
+            $stmtOrg = db()->prepare(
+                "SELECT id FROM organizations
+                 WHERE UPPER(code) = :ocode
+                   AND deleted_at IS NULL
+                   AND COALESCE(status, 'active') = 'active'
+                 LIMIT 1"
+            );
+            $stmtOrg->execute(['ocode' => $requestedOrgCode]);
+            $foundOrgId = (string) ($stmtOrg->fetchColumn() ?: '');
+            if ($foundOrgId !== '') {
+                $targetOrgId = $foundOrgId;
+            }
+        }
+
+        $lineLoginChannelId = trim((string) get_setting(
+            $targetOrgId,
+            'line_login_channel_id',
+            env_val('LINE_LOGIN_CHANNEL_ID', '')
+        ));
 
         if ($lineLoginChannelId === '') {
-            $error = 'ยังไม่ได้ตั้งค่า LINE Login Channel ID ในหน้าตั้งค่าระบบ กรุณาเข้าสู่ระบบด้วย Username/Password ก่อน';
+            $error = '???????????????? LINE Login Channel ID ????????????????? ???????????????????? Username/Password ????';
         } else {
             $state = bin2hex(random_bytes(16));
-            $_SESSION['line_oauth_state'] = $state;
+            $_SESSION['line_oauth_state']  = $state;
+            $_SESSION['line_oauth_org_id'] = $targetOrgId;
 
             $scheme = detect_request_scheme();
             $host = (string) ($_SERVER['HTTP_HOST'] ?? 'localhost:8080');
@@ -125,10 +163,10 @@ if (isset($_GET['action']) && $_GET['action'] === 'line_login') {
 
             $authUrl = 'https://access.line.me/oauth2/v2.1/authorize?' . http_build_query([
                 'response_type' => 'code',
-                'client_id' => $lineLoginChannelId,
-                'redirect_uri' => $redirectUri,
-                'state' => $state,
-                'scope' => 'profile openid',
+                'client_id'     => $lineLoginChannelId,
+                'redirect_uri'  => $redirectUri,
+                'state'         => $state,
+                'scope'         => 'profile openid',
             ]);
 
             header('Location: ' . $authUrl);
@@ -138,7 +176,6 @@ if (isset($_GET['action']) && $_GET['action'] === 'line_login') {
         $error = $e->getMessage();
     }
 }
-
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $usernameInput = trim((string) ($_POST['username'] ?? ''));
     $passwordInput = (string) ($_POST['password'] ?? '');

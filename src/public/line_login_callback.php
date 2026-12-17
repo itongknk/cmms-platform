@@ -43,11 +43,22 @@ if ($code === '' || $state === '' || $expectedState === '' || !hash_equals($expe
     exit;
 }
 
+$requestedOrgId = trim((string) ($_SESSION['line_oauth_org_id'] ?? ''));
+unset($_SESSION['line_oauth_org_id']);
+
 $orgStmt = db()->query('SELECT id FROM organizations WHERE deleted_at IS NULL ORDER BY created_at ASC LIMIT 1');
 $defaultOrgId = (string) ($orgStmt ? ($orgStmt->fetchColumn() ?: '') : '');
 
-$channelId = trim((string) get_setting($defaultOrgId, 'line_login_channel_id', env_val('LINE_LOGIN_CHANNEL_ID', '')));
-$channelSecret = trim((string) get_setting($defaultOrgId, 'line_login_channel_secret', env_val('LINE_LOGIN_CHANNEL_SECRET', '')));
+$resolvedOrgId = '';
+if ($requestedOrgId !== '') {
+    $checkOrg = db()->prepare('SELECT id FROM organizations WHERE id::text = :oid AND deleted_at IS NULL LIMIT 1');
+    $checkOrg->execute(['oid' => $requestedOrgId]);
+    $resolvedOrgId = (string) ($checkOrg->fetchColumn() ?: '');
+}
+$lookupOrgId = $resolvedOrgId !== '' ? $resolvedOrgId : $defaultOrgId;
+
+$channelId = trim((string) get_setting($lookupOrgId, 'line_login_channel_id', env_val('LINE_LOGIN_CHANNEL_ID', '')));
+$channelSecret = trim((string) get_setting($lookupOrgId, 'line_login_channel_secret', env_val('LINE_LOGIN_CHANNEL_SECRET', '')));
 
 if ($channelId === '' || $channelSecret === '') {
     $_SESSION['login_flash_error'] = 'ยังไม่ได้ตั้งค่า LINE Login Channel ID หรือ Channel Secret';
@@ -175,13 +186,15 @@ if ($user) {
 }
 
 $_SESSION['pending_line_bind'] = [
-    'line_user_id' => $lineUserId,
-    'display_name' => $displayName,
+    'line_user_id'    => $lineUserId,
+    'display_name'    => $displayName,
+    'organization_id' => $lookupOrgId,
 ];
 $_SESSION['pending_line_profile'] = [
-    'line_user_id' => $lineUserId,
-    'display_name' => $displayName,
-    'picture_url'  => $pictureUrl,
+    'line_user_id'    => $lineUserId,
+    'display_name'    => $displayName,
+    'picture_url'     => $pictureUrl,
+    'organization_id' => $lookupOrgId,
 ];
 header('Location: /login.php');
 exit;

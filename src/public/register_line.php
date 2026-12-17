@@ -15,14 +15,30 @@ $lineUserId      = (string) $pendingLine['line_user_id'];
 $lineDisplayName = (string) ($pendingLine['display_name'] ?? 'พนักงาน LINE');
 $linePictureUrl  = (string) ($pendingLine['picture_url'] ?? '');
 
-$orgStmt = db()->query('SELECT id, name FROM organizations ORDER BY created_at ASC LIMIT 1');
-$orgRow  = $orgStmt->fetch();
-$orgId   = (string) ($orgRow['id'] ?? '');
-$orgName = (string) ($orgRow['name'] ?? 'Main Enterprise Organization');
+$orgId = '';
+$orgName = '';
+$scopedOrgId = trim((string) ($pendingLine['organization_id'] ?? ''));
+
+if ($scopedOrgId !== '') {
+    $scopedStmt = db()->prepare('SELECT id, name FROM organizations WHERE id::text = :oid AND deleted_at IS NULL LIMIT 1');
+    $scopedStmt->execute(['oid' => $scopedOrgId]);
+    $scopedRow = $scopedStmt->fetch();
+    if ($scopedRow) {
+        $orgId   = (string) ($scopedRow['id'] ?? '');
+        $orgName = (string) ($scopedRow['name'] ?? '');
+    }
+}
+
+if ($orgId === '') {
+    $orgStmt = db()->query('SELECT id, name FROM organizations ORDER BY created_at ASC LIMIT 1');
+    $orgRow  = $orgStmt ? $orgStmt->fetch() : null;
+    $orgId   = (string) ($orgRow['id'] ?? '');
+    $orgName = (string) ($orgRow['name'] ?? 'Main Enterprise Organization');
+}
 
 if ($orgId === '') {
     http_response_code(500);
-    exit('ไม่พบข้อมูลองค์กรหลักในระบบ');
+    exit('???????????????????????????');
 }
 
 function get_table_columns(PDO $pdo, string $table): array
