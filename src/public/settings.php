@@ -12,7 +12,23 @@ if (!can('audit.view') && !can('org.manage')) {
 }
 
 $user = current_user();
-$orgId = (string) $user['organization_id'];
+$orgId = trim((string) ($user['organization_id'] ?? ''));
+$isPlatformAdmin = !empty($user['is_platform_admin']) || !empty($_SESSION['is_platform_admin']);
+if ($isPlatformAdmin) {
+    $reqOrgId = trim((string) ($_POST['target_org_id'] ?? $_GET['org_id'] ?? $_GET['organization_id'] ?? ''));
+    if ($reqOrgId !== '' && preg_match('/^[0-9a-fA-F-]{36}$/', $reqOrgId)) {
+        try {
+            $chkOrg = db()->prepare('SELECT id FROM public.organizations WHERE id::text = :id LIMIT 1');
+            $chkOrg->execute([':id' => $reqOrgId]);
+            $foundOrg = $chkOrg->fetchColumn();
+            if (is_string($foundOrg) && $foundOrg !== '') {
+                $orgId = $foundOrg;
+            }
+        } catch (Throwable $e) {
+            error_log('settings.php org lookup error: ' . $e->getMessage());
+        }
+    }
+}
 $canEdit = can('org.manage') || can('identity.manage');
 $flash = null;
 
