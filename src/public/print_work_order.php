@@ -70,6 +70,23 @@ function ewo(string $v): string {
 }
 
 $idParam = trim((string) ($_GET['id'] ?? ''));
+$sessionUser = is_array($_SESSION['cmms_user'] ?? null) ? $_SESSION['cmms_user'] : [];
+$actorOrgId = trim((string) (
+    $sessionUser['organization_id']
+    ?? $_SESSION['organization_id']
+    ?? $_SESSION['org_id']
+    ?? ''
+));
+$isPlatformAdmin = !empty($sessionUser['is_platform_admin']) || !empty($_SESSION['is_platform_admin']);
+$requestedOrgId = trim((string) ($_GET['organization_id'] ?? $_GET['org_id'] ?? ''));
+
+if ($actorOrgId === '' && !$isPlatformAdmin) {
+    http_response_code(401);
+    echo '<!doctype html><html lang="th"><head><meta charset="utf-8"><title>???????????????</title></head><body style="font-family:sans-serif;padding:2rem;"><h3>??????????????????????????????????????</h3><a href="login.php">?????????????????</a></body></html>';
+    exit;
+}
+
+$effectiveOrgId = $isPlatformAdmin && $requestedOrgId !== '' ? $requestedOrgId : $actorOrgId;
 $codeParam = trim((string) ($_GET['wo'] ?? ($_GET['wo_number'] ?? '')));
 
 $wo = null;
@@ -78,20 +95,20 @@ if ($idParam !== '') {
         SELECT wo.*, COALESCE(b.name, 'ไม่ระบุสาขา') AS branch_name
         FROM work_orders wo
         LEFT JOIN branches b ON b.id = wo.branch_id
-        WHERE wo.deleted_at IS NULL AND wo.id::text = :id
+        WHERE wo.deleted_at IS NULL AND wo.id::text = :id AND (:org = '' OR wo.organization_id::text = :org)
         LIMIT 1
     ");
-    $stmt->execute([':id' => $idParam]);
+    $stmt->execute([':id' => $idParam, ':org' => $effectiveOrgId]);
     $wo = $stmt->fetch() ?: null;
 } elseif ($codeParam !== '') {
     $stmt = $pdo->prepare("
         SELECT wo.*, COALESCE(b.name, 'ไม่ระบุสาขา') AS branch_name
         FROM work_orders wo
         LEFT JOIN branches b ON b.id = wo.branch_id
-        WHERE wo.deleted_at IS NULL AND wo.wo_number = :code
+        WHERE wo.deleted_at IS NULL AND wo.wo_number = :code AND (:org = '' OR wo.organization_id::text = :org)
         LIMIT 1
     ");
-    $stmt->execute([':code' => $codeParam]);
+    $stmt->execute([':code' => $codeParam, ':org' => $effectiveOrgId]);
     $wo = $stmt->fetch() ?: null;
 } else {
     $stmt = $pdo->query("

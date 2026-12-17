@@ -338,7 +338,27 @@ try {
         ':range_end2'   => $rangeEnd,
     ];
 
-    $woScopeSql = buildCalendarScopeCondition('wo', $hasAllBranches, $allowedBranchIds, $currentUserId, $params, 'wo', true);
+    $calSessionUser = is_array($_SESSION['cmms_user'] ?? null) ? $_SESSION['cmms_user'] : [];
+$calActorOrgId = trim((string) (
+    $calSessionUser['organization_id']
+    ?? $_SESSION['organization_id']
+    ?? $_SESSION['org_id']
+    ?? ''
+));
+$calIsPlatformAdmin = !empty($calSessionUser['is_platform_admin']) || !empty($_SESSION['is_platform_admin']);
+$calReqOrgId = trim((string) ($_GET['organization_id'] ?? $_GET['org_id'] ?? ''));
+$calEffectiveOrgId = $calIsPlatformAdmin && $calReqOrgId !== '' ? $calReqOrgId : $calActorOrgId;
+
+$woOrgSql = '';
+$ceOrgSql = '';
+if ($calEffectiveOrgId !== '') {
+    $params[':cal_org_wo'] = $calEffectiveOrgId;
+    $params[':cal_org_ce'] = $calEffectiveOrgId;
+    $woOrgSql = " AND EXISTS (SELECT 1 FROM public.branches b_org_wo WHERE b_org_wo.id = wo.branch_id AND b_org_wo.organization_id::text = :cal_org_wo AND b_org_wo.deleted_at IS NULL)";
+    $ceOrgSql = " AND EXISTS (SELECT 1 FROM public.branches b_org_ce WHERE b_org_ce.id = ce.branch_id AND b_org_ce.organization_id::text = :cal_org_ce AND b_org_ce.deleted_at IS NULL)";
+}
+
+$woScopeSql = buildCalendarScopeCondition('wo', $hasAllBranches, $allowedBranchIds, $currentUserId, $params, 'wo', true);
     $ceScopeSql = buildCalendarScopeCondition('ce', $hasAllBranches, $allowedBranchIds, $currentUserId, $params, 'ce', false);
 
     $woBranchFilterSql = '';
@@ -387,6 +407,7 @@ try {
                 COALESCE(u.username, '') AS assignee_name
             FROM work_orders wo
             LEFT JOIN branches b ON b.id = wo.branch_id
+            WHERE 1=1 
             LEFT JOIN LATERAL (
                 SELECT s.assigned_user_id, s.scheduled_start, s.scheduled_end, s.schedule_status
                 FROM public.work_order_schedules s
@@ -433,7 +454,8 @@ try {
             FROM central_calendar_events ce
             LEFT JOIN branches b ON b.id = ce.branch_id
             WHERE ce.starts_at BETWEEN :range_start2 AND :range_end2
-              {$ceScopeSql}
+              
+              
               {$ceBranchFilterSql}
               {$ceCategorySql}
         ";
