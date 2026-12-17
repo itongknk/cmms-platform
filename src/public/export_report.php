@@ -72,7 +72,43 @@ $branchId = trim((string)($_GET['branch_id'] ?? ''));
 $category = trim((string)($_GET['category'] ?? ''));
 $status   = trim((string)($_GET['status'] ?? ''));
 $q        = trim((string)($_GET['q'] ?? ''));
-$orgFilter = trim((string)($_SESSION['organization_id'] ?? $_SESSION['org_id'] ?? $_GET['organization_id'] ?? ''));
+$bootstrapCandidates = [
+    __DIR__ . '/includes/bootstrap.php',
+    __DIR__ . '/../includes/bootstrap.php',
+    __DIR__ . '/../../includes/bootstrap.php',
+];
+foreach ($bootstrapCandidates as $bootCandidate) {
+    if (is_file($bootCandidate)) {
+        require_once $bootCandidate;
+        break;
+    }
+}
+if (function_exists('require_login')) {
+    require_login();
+}
+$authUser = function_exists('current_user') ? current_user() : null;
+if (!is_array($authUser) && empty($_SESSION['user_id']) && empty($_SESSION['cmms_user']['id'])) {
+    http_response_code(401);
+    exit('Unauthorized');
+}
+$isPlatformAdmin = !empty($authUser['is_platform_admin']) || !empty($_SESSION['is_platform_admin']);
+$sessionOrgId = trim((string)(
+    $authUser['organization_id']
+    ?? $_SESSION['organization_id']
+    ?? $_SESSION['org_id']
+    ?? $_SESSION['cmms_user']['organization_id']
+    ?? ''
+));
+$requestedOrgId = trim((string)($_GET['organization_id'] ?? ''));
+if ($isPlatformAdmin && $requestedOrgId !== '') {
+    $orgFilter = $requestedOrgId;
+} else {
+    $orgFilter = $sessionOrgId;
+}
+if (!$isPlatformAdmin && $orgFilter === '') {
+    http_response_code(403);
+    exit('Organization scope required');
+}
 
 $rows = [];
 $totalCostAmount = 0.0;

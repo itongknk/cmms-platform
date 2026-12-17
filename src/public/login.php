@@ -288,6 +288,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 <i class="fa-solid fa-right-to-bracket me-1"></i> เข้าสู่ระบบ
             </button>
         </form>
+        <div class="text-center mt-2">
+            <a href="/register_org.php" class="small fw-semibold text-decoration-none">????????????????????? (Sub-data)</a>
+        </div>
+
 
         <hr class="my-3">
 
