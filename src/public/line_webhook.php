@@ -516,7 +516,46 @@ foreach ($payload['events'] as $event) {
             }
 
             $errDetail = null;
-            if (send_line_reply_text($replyToken, $accessToken, $replyText, $errDetail)) {
+            $sentOk = false;
+
+            if ($eventType === 'follow') {
+                $flexPath = __DIR__ . '/assets/line_welcome_flex.json';
+                $flexRaw = is_readable($flexPath) ? (string) file_get_contents($flexPath) : '';
+                $flexDecoded = $flexRaw !== '' ? json_decode($flexRaw, true) : null;
+
+                if (is_array($flexDecoded) && json_last_error() === JSON_ERROR_NONE) {
+                    $chFlex = curl_init('https://api.line.me/v2/bot/message/reply');
+                    curl_setopt_array($chFlex, [
+                        CURLOPT_POST => true,
+                        CURLOPT_RETURNTRANSFER => true,
+                        CURLOPT_TIMEOUT => 10,
+                        CURLOPT_HTTPHEADER => [
+                            'Content-Type: application/json',
+                            'Authorization: Bearer ' . $accessToken,
+                        ],
+                        CURLOPT_POSTFIELDS => json_encode([
+                            'replyToken' => $replyToken,
+                            'messages' => [$flexDecoded],
+                        ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
+                    ]);
+                    $flexResp = curl_exec($chFlex);
+                    $flexCode = (int) curl_getinfo($chFlex, CURLINFO_HTTP_CODE);
+                    $flexErr = curl_error($chFlex);
+                    curl_close($chFlex);
+
+                    if ($flexResp !== false && $flexCode >= 200 && $flexCode < 300) {
+                        $sentOk = true;
+                    } else {
+                        $errDetail = 'flex_reply_failed(' . $flexCode . '): ' . ($flexErr !== '' ? $flexErr : (string) $flexResp);
+                    }
+                }
+            }
+
+            if (!$sentOk && send_line_reply_text($replyToken, $accessToken, $replyText, $errDetail)) {
+                $sentOk = true;
+            }
+
+            if ($sentOk) {
                 $replied++;
             } else {
                 @file_put_contents('/tmp/last_line_debug.txt', 'reply failed: ' . (string) $errDetail . "\n", FILE_APPEND);
