@@ -7,6 +7,9 @@ require_once __DIR__ . '/includes/line_notify.php';
 
 if (file_exists(__DIR__ . '/includes/work_order_attachments.php')) {
     require_once __DIR__ . '/includes/work_order_attachments.php';
+if (file_exists(__DIR__ . '/includes/google_drive_sync.php')) {
+    require_once __DIR__ . '/includes/google_drive_sync.php';
+}
 }
 
 require_login();
@@ -336,6 +339,22 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && (string)($_POST['action'] ?? '') ==
         $updWo = $pdo->prepare("UPDATE work_orders SET asset_id = :aid, updated_at = NOW() WHERE id = :id");
         $updWo->execute([':aid' => $newAssetId, ':id' => $woRow['id']]);
         $pdo->commit();
+
+            // [CMMS_DRIVE_POST_COMMIT_SYNC]
+            if (!empty($savedAttachments) && function_exists('cmms_drive_handle_sync_post') && function_exists('cmms_drive_upload_attachment_real')) {
+                $syncActor = is_array($currentUser ?? null)
+                    ? $currentUser
+                    : ['id' => $userId !== '' ? $userId : null, 'organization_id' => $orgId, 'branch_id' => $branchId];
+                foreach ($savedAttachments as $attRow) {
+                    $attId = (string) ($attRow['id'] ?? '');
+                    if ($attId === '') { continue; }
+                    try {
+                        cmms_drive_handle_sync_post($pdo, $syncActor, $attId, 'cmms_drive_upload_attachment_real');
+                    } catch (Throwable $driveErr) {
+                        error_log('CMMS Drive post-commit sync skipped/failed (' . $attId . '): ' . $driveErr->getMessage());
+                    }
+                }
+            }
 
         if ($dupCheckAssetId !== '' && (string)$newAssetId === $dupCheckAssetId) {
             $_SESSION['wo_flash'] = [
@@ -875,6 +894,28 @@ $returnFilterQuery = array_filter([
         'date_to'        => (preg_match('/^\d{4}-\d{2}-\d{2}$/', trim((string) ($_GET['date_to'] ?? ''))) ? trim((string) ($_GET['date_to'] ?? '')) : ''),
 ], static fn(string $val): bool => $val !== '');
 
+// [CMMS_DRIVE_SYNC_ATTACHMENT_POST]
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && (string) ($_POST['action'] ?? '') === 'sync_drive_attachment') {
+    if (function_exists('verify_csrf')) { verify_csrf(); }
+    $syncAttId = trim((string) ($_POST['attachment_id'] ?? ''));
+    $syncRoles = array_values(array_unique(array_filter(array_map(
+        static fn($r) => strtolower(trim((string) $r)),
+        array_merge((array) ($user['role_codes'] ?? []), (array) ($_SESSION['user_roles'] ?? []), [$user['role'] ?? $_SESSION['user_role'] ?? ''])
+    ))));
+    $syncActor = is_array($user ?? null) ? $user : ['id' => $_SESSION['user_id'] ?? null];
+    if (!function_exists('cmms_drive_handle_sync_post') || !function_exists('cmms_drive_upload_attachment_real')) {
+        $flash = ['type' => 'danger', 'msg' => 'ระบบซิงก์ Google Drive ยังไม่พร้อมใช้งาน'];
+    } else {
+        $res = cmms_drive_handle_sync_post($pdo, $syncActor, $syncAttId, 'cmms_drive_upload_attachment_real', $syncRoles);
+        if (!empty($res['ok'])) {
+            $flash = ['type' => 'success', 'msg' => 'ซิงก์ไฟล์ขึ้น Google Drive สำเร็จ (' . ($res['drive_file_id'] ?? '') . ')'];
+        } else {
+            $errCode = (string) ($res['error'] ?? $res['status'] ?? 'sync_failed');
+            $flash = ['type' => 'danger', 'msg' => 'ซิงก์ไฟล์ขึ้น Google Drive ไม่สำเร็จ: ' . $errCode];
+        }
+    }
+}
+
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     verify_csrf();
     $action = (string) ($_POST['action'] ?? 'create_wo');
@@ -1321,9 +1362,18 @@ if (in_array($rawDecision, ['approve', 'approved', 'ok', 'yes'], true)) {
         default       => 'ขอทบทวนค่าใช้จ่าย',
     };
     $logNote = "[$decisionTag] $decisionLabel (" . number_format($currentCost, 2) . " บาท)" . ($approvalNote !== '' ? " — $approvalNote" : '');
+    $woCols = function_exists('get_columns_wo') ? get_columns_wo($pdo, 'work_orders') : [];
+    $prevApprovedBy = (string) ($woRow['approved_by_user_id'] ?? '');
+
     $pdo->beginTransaction();
     try {
-        $pdo->prepare('UPDATE work_orders SET updated_at = NOW() WHERE id::text = :id')->execute(['id' => (string) $woRow['id']]);
+        if ($decision === 'approve' && isset($woCols['approved_by_user_id']) && $actorId !== '') {
+            $pdo->prepare('UPDATE work_orders SET approved_by_user_id = :uid, updated_at = NOW() WHERE id::text = :id')
+                ->execute(['uid' => $actorId, 'id' => (string) $woRow['id']]);
+        } else {
+            $pdo->prepare('UPDATE work_orders SET updated_at = NOW() WHERE id::text = :id')
+                ->execute(['id' => (string) $woRow['id']]);
+        }
         if (table_exists_wo($pdo, 'work_order_status_logs')) {
             $logCols = get_columns_wo($pdo, 'work_order_status_logs');
             if (isset($logCols['to_status'])) {
@@ -1344,9 +1394,42 @@ if (in_array($rawDecision, ['approve', 'approved', 'ok', 'yes'], true)) {
         if ($pdo->inTransaction()) { $pdo->rollBack(); }
         throw $e;
     }
-    if (function_exists('write_audit')) {
-        write_audit($orgId, (string) ($woRow['branch_id'] ?? ''), $actorId !== '' ? $actorId : null, $decision === 'approve' ? 'work_order.cost_approved' : 'work_order.cost_revision_requested', 'work_orders', (string) $woRow['id'], ['cost_decision_state' => 'pending', 'total_cost' => $currentCost], array_filter(['cost_decision_state' => $decision === 'approve' ? 'approved' : 'revision_requested', 'total_cost' => $currentCost, 'approval_note' => $approvalNote !== '' ? $approvalNote : null], static fn($v) => $v !== null));
+
+    $auditAction = match ($decision) {
+        'approve'     => 'work_order.cost_approved',
+        'reject_cost' => 'work_order.cost_rejected',
+        default       => 'work_order.cost_revision_requested',
+    };
+    $auditState = match ($decision) {
+        'approve'     => 'approved',
+        'reject_cost' => 'rejected',
+        default       => 'revision_requested',
+    };
+    $oldAudit = ['cost_decision_state' => 'pending', 'total_cost' => $currentCost];
+    $newAudit = [
+        'cost_decision_state' => $auditState,
+        'decision'            => $decision,
+        'total_cost'          => $currentCost,
+        'approval_note'       => $approvalNote !== '' ? $approvalNote : null,
+    ];
+    if ($decision === 'approve' && isset($woCols['approved_by_user_id']) && $actorId !== '') {
+        $oldAudit['approved_by_user_id'] = $prevApprovedBy !== '' ? $prevApprovedBy : null;
+        $newAudit['approved_by_user_id'] = $actorId;
     }
+
+    if (function_exists('write_audit')) {
+        write_audit(
+            $orgId,
+            (string) ($woRow['branch_id'] ?? ''),
+            $actorId !== '' ? $actorId : null,
+            $auditAction,
+            'work_orders',
+            (string) $woRow['id'],
+            $oldAudit,
+            array_filter($newAudit, static fn($v) => $v !== null)
+        );
+    }
+
         if (function_exists('notify_cost_approval_decided')) {
         try {
             $notifyOrgId = (string) ($woRow['organization_id'] ?? $orgId ?? '');
@@ -1679,6 +1762,10 @@ if ($workOrders && function_exists('cmms_get_work_order_attachments') && table_e
     foreach ($workOrders as $woItem) {
         $wid = (string) $woItem['id'];
         $rawAtts = cmms_get_work_order_attachments($pdo, $orgId, $wid);
+        $__rowBranch = isset($wo['branch_id']) && $wo['branch_id'] !== '' ? (string) $wo['branch_id'] : null;
+        $GLOBALS['__cmms_can_sync_drive_default'] = function_exists('cmms_drive_authorize')
+            ? (bool) (cmms_drive_authorize($pdo, (array) ($user ?? []), 'sync_push', (string) ($orgId ?? ''), $__rowBranch, (array) ($woRoleCodes ?? []))['allowed'] ?? false)
+            : false;
         $attachmentsByWo[$wid] = normalize_wo_attachments(is_array($rawAtts) ? $rawAtts : []);
     }
 }
@@ -1723,7 +1810,7 @@ if (!empty($workOrders) && function_exists('table_exists_wo') && table_exists_wo
     $__allWoIds = array_values(array_unique(array_filter(array_map(static fn($r) => trim((string) ($r['id'] ?? '')), $workOrders))));
     if (!empty($__allWoIds)) {
         $__ph = implode(',', array_fill(0, count($__allWoIds), '?'));
-        $__logStmt = $pdo->prepare("SELECT work_order_id, comment, created_at FROM work_order_status_logs WHERE work_order_id::text IN ({$__ph}) AND (comment LIKE '[cost_approved]%' OR comment LIKE '[cost_revision_requested]%' OR comment LIKE '[cost_rejected]%' OR comment LIKE '[cost_approval_requested]%') ORDER BY created_at DESC");
+        $__logStmt = $pdo->prepare("SELECT work_order_id, comment, created_at FROM work_order_status_logs WHERE work_order_id::text IN ({$__ph}) AND (comment LIKE '[cost_approved]%' OR comment LIKE '[cost_revision_requested]%' OR comment LIKE '[cost_rejected]%' OR comment LIKE '[cost_approval_requested]%') ORDER BY created_at DESC, id DESC");
         $__logStmt->execute($__allWoIds);
         foreach ($__logStmt->fetchAll(PDO::FETCH_ASSOC) as $__lg) {
             $__wk = trim((string) ($__lg['work_order_id'] ?? ''));

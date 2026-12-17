@@ -673,9 +673,20 @@ function cmms_find_cost_approver_user_ids(string $orgId, ?string $branchId = nul
 }
 
 function notify_cost_approval_decided(string $orgId, array $woData, string $decision, string $decisionNote, string $detailUrl, string $deciderName = ''): array {
-    $isApproved = strtolower(trim($decision)) === 'approve';
-    $statusLabel = $isApproved ? 'อนุมัติค่าใช้จ่ายแล้ว' : 'ขอทบทวนค่าใช้จ่าย';
-    $badgeColor = $isApproved ? '#15803D' : '#B91C1C';
+    $normDecision = strtolower(trim($decision));
+    if (in_array($normDecision, ['approve', 'approved', 'ok', 'yes'], true)) {
+        $normDecision = 'approve';
+    } elseif (in_array($normDecision, ['reject_cost', 'cost_rejected', 'reject', 'rejected', 'not_approved'], true)) {
+        $normDecision = 'reject_cost';
+    } else {
+        $normDecision = 'revise';
+    }
+
+    [$statusLabel, $badgeColor] = match ($normDecision) {
+        'approve'     => ['อนุมัติค่าใช้จ่ายแล้ว', '#15803D'],
+        'reject_cost' => ['ไม่อนุมัติงบประมาณ', '#7F1D1D'],
+        default       => ['ขอทบทวนค่าใช้จ่าย', '#B91C1C'],
+    };
 
     $targetIds = [];
     foreach (['requester_user_id', 'assigned_user_id', 'created_by'] as $col) {
@@ -724,7 +735,7 @@ function notify_cost_approval_decided(string $orgId, array $woData, string $deci
             'contents' => [
                 [
                     'type' => 'button',
-                    'style' => $isApproved ? 'primary' : 'secondary',
+                    'style' => ($normDecision === 'approve') ? 'primary' : 'secondary',
                     'height' => 'sm',
                     'action' => [
                         'type' => 'uri',

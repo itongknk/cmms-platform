@@ -122,6 +122,34 @@ if ($idParam !== '') {
     $wo = $stmt->fetch() ?: null;
 }
 
+if (file_exists(__DIR__ . '/includes/google_drive_sync.php')) {
+    require_once __DIR__ . '/includes/google_drive_sync.php';
+}
+$printUser = function_exists('current_user') ? (array) current_user() : [
+    'id' => (string) ($_SESSION['user_id'] ?? ''),
+    'organization_id' => (string) ($_SESSION['organization_id'] ?? ''),
+    'is_platform_admin' => !empty($_SESSION['is_platform_admin']),
+];
+$printRoles = (array) ($_SESSION['user_roles'] ?? []);
+if (function_exists('cmms_drive_authorize')) {
+    $printAuth = cmms_drive_authorize(
+        $pdo,
+        $printUser,
+        'view_file',
+        (string) ($wo['organization_id'] ?? ''),
+        isset($wo['branch_id']) && $wo['branch_id'] !== '' ? (string) $wo['branch_id'] : null,
+        $printRoles
+    );
+    if (empty($printAuth['allowed'])) {
+        http_response_code(403);
+        echo '<!doctype html><html lang="th"><head><meta charset="utf-8"><title>ไม่มีสิทธิ์เข้าถึง</title></head><body style="font-family:sans-serif;padding:2rem;"><h3>ไม่มีสิทธิ์เข้าถึงใบแจ้งซ่อมนี้</h3><a href="work_orders.php">กลับหน้าใบแจ้งซ่อม</a></body></html>';
+        exit;
+    }
+}
+$printAttachments = function_exists('cmms_drive_fetch_print_attachments')
+    ? cmms_drive_fetch_print_attachments($pdo, (string) ($wo['id'] ?? ''))
+    : [];
+
 if (!$wo) {
     http_response_code(404);
     echo '<!doctype html><html lang="th"><head><meta charset="utf-8"><title>ไม่พบใบแจ้งซ่อม</title></head><body style="font-family:sans-serif;padding:2rem;"><h3>ไม่พบข้อมูลใบแจ้งซ่อม</h3><a href="work_orders.php">กลับไปหน้าใบแจ้งซ่อม</a></body></html>';
@@ -150,7 +178,7 @@ try {
         FROM work_order_status_logs
         WHERE work_order_id::text = :wid
           AND (comment LIKE '[cost_approved]%' OR comment LIKE '[cost_revision_requested]%' OR comment LIKE '[cost_rejected]%' OR comment LIKE '[cost_approval_requested]%')
-        ORDER BY created_at DESC
+        ORDER BY created_at DESC, id DESC
         LIMIT 1
     ");
     $stLog->execute([':wid' => (string)($wo['id'] ?? '')]);
@@ -165,7 +193,7 @@ try {
         } elseif (str_starts_with($lgComment, '[cost_approval_requested]')) {
             $costApprovalLabel = 'รออนุมัติค่าใช้จ่าย';
         }
-        if (preg_match('/—\s*(.+)$/u', $lgComment, $mNote)) {
+        if (preg_match('/^\[[^\]]+\]\s*[^\r\n]+?\s+—\s*(.+)$/u', $lgComment, $mNote)) {
             $costApprovalNote = trim((string)$mNote[1]);
         }
     }
@@ -324,6 +352,39 @@ foreach (['estimated_cost', 'actual_cost', 'total_cost', 'cost'] as $ck) {
         <td colspan="4" class="text-end">รวมค่าใช้จ่ายทั้งสิ้น (บาท)</td>
         <td class="text-end"><?= $estCost > 0 ? number_format($estCost, 2) : '0.00' ?></td>
       </tr>
+    </tbody>
+  </table>
+
+  <div class="fw-semibold mb-2">สถานะไฟล์แนบประกอบใบแจ้งซ่อม (อ่านอย่างเดียว)</div>
+  <table class="table table-bordered table-sm mb-3">
+    <thead class="table-light">
+      <tr>
+        <th style="width: 7%;" class="text-center">#</th>
+        <th>ชื่อไฟล์</th>
+        <th style="width: 24%;">สถานะการซิงก์ Drive</th>
+      </tr>
+    </thead>
+    <tbody>
+      <?php if (empty($printAttachments)): ?>
+        <tr><td colspan="3" class="text-muted text-center">ไม่มีไฟล์แนบ</td></tr>
+      <?php else: ?>
+        <?php foreach ($printAttachments as $idx => $pa): ?>
+          <?php
+            $stRaw = (string) ($pa['drive_sync_status'] ?? 'pending');
+            $stLabel = match ($stRaw) {
+                'synced' => 'ซิงก์ Drive แล้ว',
+                'failed' => 'ซิงก์ไม่สำเร็จ (มีไฟล์ในระบบ)',
+                'skipped' => 'ไม่ส่ง Drive',
+                default => 'รอซิงก์ Drive',
+            };
+          ?>
+          <tr>
+            <td class="text-center text-muted"><?= (int) ($idx + 1) ?></td>
+            <td><?= ewo((string) ($pa['original_name'] ?? $pa['file_name'] ?? 'attachment')) ?></td>
+            <td><?= ewo($stLabel) ?></td>
+          </tr>
+        <?php endforeach; ?>
+      <?php endif; ?>
     </tbody>
   </table>
 

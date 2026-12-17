@@ -196,6 +196,7 @@ function cmms_get_work_order_attachments(PDO $pdo, string $orgId, string $workOr
     $stmt = $pdo->prepare(
         "SELECT a.id, a.work_order_id, a.stage, a.original_name, a.file_path AS url,
                 a.mime_type, a.file_size, a.created_at,
+                a.drive_sync_status, a.drive_file_id, a.drive_last_error, a.drive_synced_at,
                 COALESCE(e.full_name, u.username, 'ผู้ใช้งาน') AS uploaded_by_name
          FROM work_order_attachments a
          LEFT JOIN users u ON u.id = a.uploaded_by
