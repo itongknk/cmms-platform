@@ -1,0 +1,158 @@
+{
+    "type": "flex",
+    "altText": "??????????????????????????? CMMS ? ????????????????? ??????????? ???????????????????????",
+    "contents": {
+        "type": "bubble",
+        "size": "mega",
+        "header": {
+            "type": "box",
+            "layout": "vertical",
+            "backgroundColor": "#0F172A",
+            "paddingAll": "20px",
+            "contents": [
+                {
+                    "type": "text",
+                    "text": "CMMS PLATFORM",
+                    "color": "#38BDF8",
+                    "size": "xs",
+                    "weight": "bold"
+                },
+                {
+                    "type": "text",
+                    "text": "???????????????????????????????",
+                    "color": "#FFFFFF",
+                    "size": "lg",
+                    "weight": "bold",
+                    "margin": "xs",
+                    "wrap": true
+                },
+                {
+                    "type": "text",
+                    "text": "??????????????????????????????????????????",
+                    "color": "#CBD5E1",
+                    "size": "sm",
+                    "margin": "xs",
+                    "wrap": true
+                }
+            ]
+        },
+        "body": {
+            "type": "box",
+            "layout": "vertical",
+            "spacing": "md",
+            "paddingAll": "20px",
+            "contents": [
+                {
+                    "type": "box",
+                    "layout": "horizontal",
+                    "spacing": "sm",
+                    "contents": [
+                        {
+                            "type": "text",
+                            "text": "?",
+                            "color": "#0284C7",
+                            "size": "sm",
+                            "weight": "bold",
+                            "flex": 0
+                        },
+                        {
+                            "type": "text",
+                            "text": "????????: ????????????????????????????????????????????????",
+                            "color": "#334155",
+                            "size": "sm",
+                            "wrap": true,
+                            "flex": 1
+                        }
+                    ]
+                },
+                {
+                    "type": "box",
+                    "layout": "horizontal",
+                    "spacing": "sm",
+                    "contents": [
+                        {
+                            "type": "text",
+                            "text": "?",
+                            "color": "#16A34A",
+                            "size": "sm",
+                            "weight": "bold",
+                            "flex": 0
+                        },
+                        {
+                            "type": "text",
+                            "text": "???????????: ???????? LINE ????????????????????????????????",
+                            "color": "#334155",
+                            "size": "sm",
+                            "wrap": true,
+                            "flex": 1
+                        }
+                    ]
+                },
+                {
+                    "type": "box",
+                    "layout": "horizontal",
+                    "spacing": "sm",
+                    "contents": [
+                        {
+                            "type": "text",
+                            "text": "?",
+                            "color": "#4F46E5",
+                            "size": "sm",
+                            "weight": "bold",
+                            "flex": 0
+                        },
+                        {
+                            "type": "text",
+                            "text": "???????????????????: ?????? Sub-data ?????????????????????? Super Admin",
+                            "color": "#334155",
+                            "size": "sm",
+                            "wrap": true,
+                            "flex": 1
+                        }
+                    ]
+                }
+            ]
+        },
+        "footer": {
+            "type": "box",
+            "layout": "vertical",
+            "spacing": "sm",
+            "paddingAll": "20px",
+            "paddingTop": "0px",
+            "contents": [
+                {
+                    "type": "button",
+                    "style": "primary",
+                    "color": "#0284C7",
+                    "height": "sm",
+                    "action": {
+                        "type": "uri",
+                        "label": "????????",
+                        "uri": "http://localhost:8080/work_orders.php?from=line_welcome"
+                    }
+                },
+                {
+                    "type": "button",
+                    "style": "secondary",
+                    "height": "sm",
+                    "action": {
+                        "type": "uri",
+                        "label": "???????????",
+                        "uri": "http://localhost:8080/register_line.php?from=line_welcome"
+                    }
+                },
+                {
+                    "type": "button",
+                    "style": "primary",
+                    "color": "#4F46E5",
+                    "height": "sm",
+                    "action": {
+                        "type": "uri",
+                        "label": "???????????????????",
+                        "uri": "http://localhost:8080/register_org.php?from=line_welcome"
+                    }
+                }
+            ]
+        }
+    }
+}
