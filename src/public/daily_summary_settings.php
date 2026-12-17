@@ -1,7 +1,33 @@
 <?php
 declare(strict_types=1);
 
+require_once __DIR__ . '/includes/bootstrap.php';
 require_once __DIR__ . '/includes/daily_summary.php';
+
+require_login();
+if (
+    !(function_exists('can') && (can('org.manage') || can('audit.view')))
+    && empty($_SESSION['is_platform_admin'])
+    && empty((is_array($_SESSION['cmms_user'] ?? null) ? $_SESSION['cmms_user']['is_platform_admin'] : false))
+) {
+    http_response_code(403);
+    exit('Forbidden: ?????????????????????????????????????????????');
+}
+
+$dsUser = function_exists('current_user') && is_array(current_user())
+    ? current_user()
+    : (is_array($_SESSION['cmms_user'] ?? null) ? $_SESSION['cmms_user'] : []);
+$dsIsPlatformAdmin = !empty($dsUser['is_platform_admin']) || !empty($_SESSION['is_platform_admin']);
+$dsActorOrgId = trim((string) ($dsUser['organization_id'] ?? $_SESSION['organization_id'] ?? $_SESSION['org_id'] ?? ''));
+$dsReqOrgId = trim((string) ($_POST['target_org_id'] ?? $_GET['org_id'] ?? $_GET['organization_id'] ?? ''));
+$dsEffectiveOrgId = ($dsIsPlatformAdmin && $dsReqOrgId !== '' && preg_match('/^[0-9a-fA-F-]{36}$/', $dsReqOrgId))
+    ? $dsReqOrgId
+    : $dsActorOrgId;
+
+if ($dsEffectiveOrgId === '' && !$dsIsPlatformAdmin) {
+    http_response_code(403);
+    exit('Forbidden: ???????????????????????????? (Sub-data)');
+}
 
 $pdo = dsGetPdo();
 $flash = null;
@@ -34,7 +60,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $scopeValueRaw = trim((string)($_POST['scope_value'] ?? ''));
             $scopeValue    = ($scopeType === 'all' || $scopeValueRaw === '') ? null : $scopeValueRaw;
             $highlightLimit = max(1, min(30, (int)($_POST['highlight_limit'] ?? 5)));
-            $orgId         = trim((string)($_SESSION['organization_id'] ?? $_SESSION['org_id'] ?? ''));
+            $orgId         = $dsEffectiveOrgId;
             $skipIfEmpty   = !empty($_POST['skip_if_empty']);
             $isEnabled     = !empty($_POST['is_enabled']);
 
@@ -133,7 +159,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $error = $e->getMessage();
     }
 }
-$schedules = $pdo->query("SELECT * FROM public.daily_summary_schedules ORDER BY send_time ASC, id ASC")->fetchAll();
+$schedStmt = $pdo->prepare("SELECT * FROM public.daily_summary_schedules WHERE (:org_id = '' OR organization_id::text = :org_id) ORDER BY send_time ASC, id ASC");
+$schedStmt->execute([':org_id' => $dsEffectiveOrgId]);
+$schedules = $schedStmt->fetchAll();
 $logs = $pdo->query("
     SELECT l.*, s.code AS schedule_code, s.name AS schedule_name
     FROM public.daily_summary_logs l

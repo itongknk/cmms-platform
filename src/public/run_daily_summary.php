@@ -19,6 +19,26 @@ if (!$loaded) {
     exit(1);
 }
 
+if (PHP_SAPI !== 'cli') {
+    $bootCand = __DIR__ . '/includes/bootstrap.php';
+    if (is_file($bootCand)) {
+        require_once $bootCand;
+    }
+    if (session_status() !== PHP_SESSION_ACTIVE) {
+        @session_start();
+    }
+    $webUser = function_exists('current_user') && is_array(current_user())
+        ? current_user()
+        : (is_array($_SESSION['cmms_user'] ?? null) ? $_SESSION['cmms_user'] : []);
+    $isAdm = !empty($webUser['is_platform_admin'])
+        || !empty($_SESSION['is_platform_admin'])
+        || (function_exists('can') && can('org.manage'));
+    if (!$isAdm) {
+        http_response_code(403);
+        exit("Forbidden: CLI or authorized administrator required\n");
+    }
+}
+
 $dryRun       = false;
 $checkDue     = false;
 $scheduleCode = null;
